@@ -23,6 +23,9 @@ Catch-up: on start and on every reconnect, GET /cache/unaligned
 first and process each key — that covers rows that predate the
 event log (backfilled rows) and events missed while down. Then
 connect SSE with the saved last_event_id and replay from there.
+The stream also reconnects at least every 10 minutes even when
+healthy, so each reconnect re-runs catch-up and a failed first
+catch-up cannot stall rows behind a stream that never drops.
 
 A failed key is logged and its event id still advances: the row
 stays unaligned, so the next catch-up retries it. Alignment never
@@ -192,10 +195,14 @@ def catch_up():
     return n
 
 
-def stream_events(last_event_id):
+def stream_events(last_event_id, deadline=None):
     """Connect to /events and yield (event_id, type, payload)
-    dicts until the stream ends or errors. Raises
-    ConnectionError on transport failure."""
+    dicts until the stream ends, errors, or `deadline` (epoch
+    seconds) passes. A deadline bounds any stall: the caller
+    re-runs catch-up and reconnects, so a failed first catch-up
+    (e.g. a flaky egress) cannot leave rows unaligned forever
+    behind a stream that never drops. Raises ConnectionError on
+    transport failure or deadline."""
     url = (f"{BASE.rstrip('/')}/events"
            f"?last_event_id={last_event_id}")
     req = urllib.request.Request(
@@ -210,6 +217,9 @@ def stream_events(last_event_id):
     data_lines = []
     try:
         while True:
+            if deadline is not None and time.time() >= deadline:
+                raise ConnectionError(
+                    "stream deadline reached, reconnecting")
             try:
                 line = resp.readline()
             except (TimeoutError, ConnectionError) as exc:
@@ -252,8 +262,13 @@ def main():
         try:
             catch_up()
             log(f"connecting to SSE (last_event_id={last_event_id})")
+            # Reconnect at least every 10 minutes even when the
+            # stream is healthy: each reconnect re-runs catch-up,
+            # so nothing can stall behind a stream that never
+            # drops (and a failed first catch-up gets retried).
+            deadline = time.time() + 600
             for event_id, event_type, payload in stream_events(
-                    last_event_id):
+                    last_event_id, deadline=deadline):
                 if event_type != "transcription-cached":
                     continue
                 audio_sha = payload.get("audio_sha256")
