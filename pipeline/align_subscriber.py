@@ -213,7 +213,8 @@ def process_key(audio_sha, prompt_sha):
         detail = resp if isinstance(resp, (str, bytes)) else resp
         return f"aligned POST HTTP {status}: {str(detail)[:300]}"
     return (f"aligned stored, guarded_words="
-            f"{resp.get('guarded_words')}")
+            f"{resp.get('guarded_words')}, dropped_words="
+            f"{resp.get('dropped_words', 0)}")
 
 
 def catch_up():

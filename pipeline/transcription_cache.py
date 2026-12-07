@@ -236,43 +236,105 @@ def count(db_path):
 # timings, not between the model and the math. So the guard, the
 # merge, and the storage all live here, server-side, on receipt.
 
+def _lcs_pairs(orig_text, al_text):
+    """Longest-common-subsequence pairing of two word-text lists.
+    Returns {original index: aligned index}. Exact DP (0.11s for
+    a 649-word song) — the aligner only deletes words, so the
+    aligned list is a subsequence of the original and the LCS
+    pairs every word it kept. difflib's greedy longest-block
+    matching is not used here: on repetitive lyrics it pairs far
+    fewer words than the true pairing."""
+    n, m = len(orig_text), len(al_text)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        oi = orig_text[i]
+        row = dp[i]
+        nxt = dp[i + 1]
+        for j in range(m - 1, -1, -1):
+            if oi == al_text[j]:
+                row[j] = nxt[j + 1] + 1
+            else:
+                row[j] = nxt[j] if nxt[j] >= row[j + 1] else row[j + 1]
+    pairs = {}
+    i = j = 0
+    while i < n and j < m:
+        if (orig_text[i] == al_text[j]
+                and dp[i][j] == dp[i + 1][j + 1] + 1):
+            pairs[i] = j
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
 def apply_guard(original, aligned, threshold=GUARD_THRESHOLD_S):
     """Apply the >2s sanity guard to finished aligned timings.
 
-    `original` and `aligned` are words.json dicts with the same
-    word list (same count, same text in order — the align step
-    re-times segments, it never re-transcribes). Returns
-    (guarded_dict, guarded_details): a new dict whose words keep
-    the aligned timings EXCEPT any word whose aligned span
-    disagrees with the original by more than `threshold` on either
-    boundary — those keep their ORIGINAL timing, and are listed in
-    guarded_details with both spans. Segment bounds are recomputed
-    from the guarded words so the blob stays self-consistent.
+    `original` and `aligned` are words.json dicts. The align step
+    re-times words, it never re-transcribes — but it CAN drop
+    words it cannot place (dogs go bark: 393 original, 319
+    aligned — non-lexical vocalizations the forced aligner
+    would not put anywhere). So the word lists are paired by
+    longest common subsequence (exact DP, not difflib —
+    difflib's greedy longest-block matching misaligns repetitive
+    lyrics, pairing only 405 of 576 words in a synthetic
+    dropped-words test where the true pairing is all 576). The
+    aligner only deletes words, never reorders or rewords them,
+    so the aligned list is a subsequence of the original and the
+    LCS pairs every word the aligner kept:
+      - a word with an aligned counterpart keeps the aligned
+        timings UNLESS the aligned span disagrees with the
+        original by more than `threshold` on either boundary —
+        then it keeps its ORIGINAL timing, listed in
+        guarded_details with both spans;
+      - a word the aligner dropped keeps its ORIGINAL timing,
+        listed in dropped_details.
+    Returns (guarded_dict, guarded_details, dropped_details).
+    Segment bounds are recomputed from the guarded words so the
+    blob stays self-consistent.
 
-    Raises ValueError when the word lists do not match (different
-    count or different text in sequence) — the aligned timings are
-    then unusable as a whole, not patchable word by word.
+    Raises ValueError when the lists cannot be paired sanely:
+    fewer than half the original words find a counterpart (the
+    aligner went off the rails — the timings are unusable as a
+    whole, not patchable word by word).
     """
     orig_words = original.get("words")
     al_words = aligned.get("words")
     if not isinstance(orig_words, list) or not isinstance(al_words, list):
         raise ValueError("original/aligned timings have no words list")
-    if len(orig_words) != len(al_words):
+    orig_text = [str(w.get("word", "")).strip() for w in orig_words]
+    al_text = [str(w.get("word", "")).strip() for w in al_words]
+    pairs = _lcs_pairs(orig_text, al_text)
+    if len(orig_words) and len(pairs) < len(orig_words) / 2:
         raise ValueError(
-            f"word count mismatch: original {len(orig_words)}, "
-            f"aligned {len(al_words)}")
+            f"too few words paired: {len(pairs)} of "
+            f"{len(orig_words)} original words found an aligned "
+            f"counterpart")
     guarded_details = []
+    dropped_details = []
     guarded_words = []
-    for i, (o, a) in enumerate(zip(orig_words, al_words)):
-        if str(o.get("word", "")).strip() != str(a.get("word", "")).strip():
-            raise ValueError(
-                f"word {i} text mismatch: original "
-                f"{o.get('word')!r} vs aligned {a.get('word')!r}")
+    for i, o in enumerate(orig_words):
         try:
             o_start, o_end = float(o["start"]), float(o["end"])
-            a_start, a_end = float(a["start"]), float(a["end"])
         except (KeyError, TypeError, ValueError):
             raise ValueError(f"word {i} missing start/end")
+        j = pairs.get(i)
+        if j is None:
+            guarded_words.append({
+                "word": o.get("word"), "start": o_start, "end": o_end,
+                "prob": o.get("prob")})
+            dropped_details.append({
+                "index": i, "word": o.get("word"),
+                "original_start": o_start, "original_end": o_end})
+            continue
+        a = al_words[j]
+        try:
+            a_start, a_end = float(a["start"]), float(a["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"word {i} aligned timing missing start/end")
         if (abs(a_start - o_start) > threshold
                 or abs(a_end - o_end) > threshold):
             guarded_words.append({
@@ -339,7 +401,7 @@ def apply_guard(original, aligned, threshold=GUARD_THRESHOLD_S):
     out["segments"] = guarded_segments
     out["duration"] = original.get("duration", aligned.get("duration"))
     out["language"] = original.get("language", aligned.get("language"))
-    return out, guarded_details
+    return out, guarded_details, dropped_details
 
 
 def store_aligned(db_path, audio_sha256, prompt_sha256, aligned, *,
@@ -347,18 +409,19 @@ def store_aligned(db_path, audio_sha256, prompt_sha256, aligned, *,
     """Validate, guard, and store aligned timings alongside the
     original. `aligned` is the finished aligned words.json dict
     from the VM. Returns (True, info) on success where info has
-    guarded_words (count) and guarded_details, or (False, error
-    string) — the original row is untouched either way, and a
-    failure here never fails a job. The stored blob keeps the
-    original's transcription metadata (model, compute_type) with
-    an "aligned" provenance block added, so it is a drop-in
+    guarded_words (count), guarded_details, dropped_words
+    (count) and dropped_details, or (False, error string) — the
+    original row is untouched either way, and a failure here
+    never fails a job. The stored blob keeps the original's
+    transcription metadata (model, compute_type) with an
+    "aligned" provenance block added, so it is a drop-in
     replacement for the original words.json."""
     try:
         orig_text, _ = lookup_raw(db_path, audio_sha256, prompt_sha256)
         if orig_text is None:
             return False, "no original transcription for this key"
         original = json.loads(orig_text)
-        guarded, details = apply_guard(original, aligned)
+        guarded, details, dropped = apply_guard(original, aligned)
     except ValueError as exc:
         return False, str(exc)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -376,6 +439,8 @@ def store_aligned(db_path, audio_sha256, prompt_sha256, aligned, *,
         "align_runtime_s": align_runtime_s,
         "guarded_words": len(details),
         "guarded_details": details,
+        "dropped_words": len(dropped),
+        "dropped_details": dropped,
     }
     raw = json.dumps(guarded, indent=1)
     try:
@@ -397,7 +462,9 @@ def store_aligned(db_path, audio_sha256, prompt_sha256, aligned, *,
     except sqlite3.Error as exc:
         return False, f"db error: {exc}"
     return True, {"guarded_words": len(details),
-                  "guarded_details": details}
+                  "guarded_details": details,
+                  "dropped_words": len(dropped),
+                  "dropped_details": dropped}
 
 
 def lookup_aligned(db_path, audio_sha256, prompt_sha256):

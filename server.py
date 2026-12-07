@@ -327,8 +327,10 @@ def post_cache_aligned(audio_sha256: str, prompt_sha256: str,
                        body: AlignedBody):
     """Receive finished aligned timings from the VM. The guard,
     the merge, and the storage all happen HERE, server-side — the
-    VM returns raw aligned timings and owns nothing else. A word
-    count/text mismatch rejects the whole submission (400); the
+    VM returns raw aligned timings and owns nothing else. Words
+    the aligner dropped keep their original timings (the guard
+    pairs by text); a submission is rejected (400) only when
+    fewer than half the original words find a counterpart. The
     original row is untouched either way. This endpoint is
     unauthenticated, like POST /jobs — the service has no auth in
     this slice, and the same trust model applies."""
@@ -342,7 +344,9 @@ def post_cache_aligned(audio_sha256: str, prompt_sha256: str,
         raise HTTPException(400, detail=info)
     return {"ok": True, "aligned": True,
             "guarded_words": info["guarded_words"],
-            "guarded_details": info["guarded_details"]}
+            "guarded_details": info["guarded_details"],
+            "dropped_words": info["dropped_words"],
+            "dropped_details": info["dropped_details"]}
 
 
 @app.get("/", response_class=HTMLResponse)
