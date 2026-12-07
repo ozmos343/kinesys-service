@@ -8,7 +8,13 @@ Endpoints:
   POST /jobs                — multipart: audio (required), lyrics
                              (required), play (.play, optional),
                              strat (.strat, optional), title (optional)
-                             -> 202 {"job_id", "status": "queued"}
+                             -> 202 {"job_id", "status": "queued"}.
+                             A .play/.strat that fails DSL validation
+                             is rejected here with 400 carrying the
+                             same errors POST /dsl/validate returns —
+                             no job is created and nothing is
+                             transcribed. No play/strat means the job
+                             proceeds exactly as before.
   GET  /jobs                — list of jobs (id, title, status)
   GET  /jobs/{id}           — status.json for the job
   GET  /jobs/{id}/video     — the finished mp4 (409 until done)
@@ -56,7 +62,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.4.0")
+app = FastAPI(title="kinesys service", version="0.5.0")
 
 # The 10 layer-0 prims (design doc layer 0): one entry each with the
 # attribute's meaning, unit, range, default, and DSL syntax. This is
@@ -164,7 +170,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.4.0",
+    return {"ok": True, "service": "kinesys", "version": "0.5.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -200,6 +206,31 @@ async def create_job(
         raise HTTPException(
             400, f"audio must be one of {sorted(AUDIO_EXTS)}, "
                  f"got {audio.filename!r}")
+    # Upload-time DSL validation (Dec 7, 2026): a bad .play/.strat
+    # fails here, before any job exists and before anything is
+    # transcribed — the same check POST /dsl/validate runs (see
+    # _validate_dsl), play first then strat, so the two can never
+    # drift apart. An empty file counts as no file, as before. The
+    # 400 detail is the validation result itself, plus which file
+    # failed, so a client can show the errors verbatim. Staging-time
+    # validation in worker._stage_plan stays as the backstop.
+    dsl_uploads = []
+    for up, name in ((play, "play.play"), (strat, "strat.strat")):
+        if up is not None and up.filename:
+            data = await up.read()
+            if data.strip():
+                dsl_uploads.append((name, data))
+    for name, data in dsl_uploads:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(400, detail={
+                "valid": False, "layers": 0,
+                "errors": [f"{name}: not utf-8 text"],
+                "warnings": [], "normalized": None, "file": name})
+        result = _validate_dsl(text)
+        if not result["valid"]:
+            raise HTTPException(400, detail={**result, "file": name})
     job_id = uuid.uuid4().hex[:12]
     job_dir = os.path.join(JOBS_DIR, job_id)
     input_dir = os.path.join(job_dir, "input")
@@ -229,12 +260,9 @@ async def create_job(
             raise HTTPException(400, "lyrics must be utf-8 text")
         with open(os.path.join(input_dir, "lyrics.txt"), "w") as f:
             f.write(lyrics_text)
-        for up, name in ((play, "play.play"), (strat, "strat.strat")):
-            if up is not None and up.filename:
-                data = await up.read()
-                if data.strip():
-                    with open(os.path.join(input_dir, name), "wb") as f:
-                        f.write(data)
+        for name, data in dsl_uploads:
+            with open(os.path.join(input_dir, name), "wb") as f:
+                f.write(data)
         job_title = title or os.path.splitext(audio.filename or "untitled")[0]
         job = {"id": job_id, "title": job_title,
                "audio_file": "audio" + audio_ext,
@@ -324,26 +352,27 @@ def _plan_uses(plan):
     return out
 
 
-@app.post("/dsl/validate")
-def validate_dsl(body: ValidateBody):
-    """Validate DSL text, after the gigglebitch plan's POST
-    /dsl/validate (§3): always HTTP 200 with {valid, layers, errors,
-    warnings, normalized}; errors are dsl:line:col strings;
-    normalized is the compiled v2 plan JSON.
+def _validate_dsl(dsl_text):
+    """Compile DSL text the way POST /dsl/validate does, and return
+    the same dict the endpoint returns: {valid, layers, errors,
+    warnings, normalized}. The check is compile + strategy
+    resolution: the parser checks @system/ names against the
+    built-in library, so an unknown system strategy fails here with
+    a dsl:line:col error; unqualified names are resolved
+    workspace-first at render time, not here. @handle/ uses are
+    warnings, not errors. POST /jobs calls this too, so upload-time
+    and endpoint validation share one code path and can never drift
+    apart. `seed` is accepted by the endpoint and ignored: compiling
+    a kinesys plan is deterministic. `layers` is the number of
+    sections in a playbook, 1 for a strategy.
 
     Deviation, stated honestly: gigglebitch validates with compile +
     a 128px dry-run render, but kinesys has no audio or word timings
-    at validate time, so there is no frame dry-run — the check is
-    compile + strategy resolution (unknown @system/ names fail here,
-    @handle/ names warn: they are recorded by the compiler and
-    resolved by the service layer at render time). `seed` is accepted
-    and ignored: compiling a kinesys plan is deterministic. `layers`
-    is the number of sections in a playbook, 1 for a strategy.
+    at validate time, so there is no frame dry-run.
     """
     from dsl import compile_source, DSLError
-    errors, warnings = [], []
     try:
-        plan = compile_source(body.dsl, filename="dsl")
+        plan = compile_source(dsl_text, filename="dsl")
     except DSLError as exc:
         line, col = exc.line, exc.col
         where = f"dsl:{line}:{col}" if line is not None else "dsl"
@@ -352,6 +381,7 @@ def validate_dsl(body: ValidateBody):
                 "errors": [f"{where}: {exc.message}"],
                 "warnings": [],
                 "normalized": None}
+    warnings = []
     for use in _plan_uses(plan):
         if use.get("namespace") == "handle":
             warnings.append(
@@ -359,8 +389,20 @@ def validate_dsl(body: ValidateBody):
                 "have no registry in this service; resolution is "
                 "deferred to render time")
     layers = len(plan["sections"]) if plan.get("kind") == "playbook" else 1
-    return {"valid": True, "layers": layers, "errors": [], "warnings":
-            warnings, "normalized": plan}
+    return {"valid": True, "layers": layers, "errors": [],
+            "warnings": warnings, "normalized": plan}
+
+
+@app.post("/dsl/validate")
+def validate_dsl(body: ValidateBody):
+    """Validate DSL text, after the gigglebitch plan's POST
+    /dsl/validate (§3): always HTTP 200 with {valid, layers, errors,
+    warnings, normalized}; errors are dsl:line:col strings;
+    normalized is the compiled v2 plan JSON. See _validate_dsl for
+    what the check covers and its honest deviation (no frame
+    dry-run: no audio or word timings at validate time).
+    """
+    return _validate_dsl(body.dsl)
 
 
 @app.get("/prims")
