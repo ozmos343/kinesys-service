@@ -9,6 +9,12 @@ User=root
 WorkingDirectory=/home/hatch/workspace/kinesys-service
 Environment=KINESYS_BASE=https://api.casuconsulto.click:8001
 Environment=KINESYS_ALIGN_STATE=/home/hatch/workspace/kinesys-service/data/align-subscriber-state.json
+# TORCH_HOME: the wav2vec2 align model (~360MB) lives in the
+# hatch cache, which survives VM restarts; /root/.cache does
+# not. Without this the service re-downloads the model after
+# every restart over the flaky egress and lands a truncated
+# checkpoint ("PytorchStreamReader failed reading zip archive").
+Environment=TORCH_HOME=/home/hatch/.cache/torch
 ExecStart=/usr/bin/python3 /home/hatch/workspace/kinesys-service/pipeline/align_subscriber.py
 Restart=always
 RestartSec=10
