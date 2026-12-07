@@ -1,0 +1,53 @@
+# dj-guest v2 test playbook — exercises the generic v2-plan renderer
+# across the whole song: letter-level, center-stack, structure/build,
+# line, tracking, glitch approximations, a workspace strategy with a
+# create, a link, and a condition link.
+playbook "dj-guest-v2" for song dj-guest {
+  section verse-1, lines 1..8 {
+    use "@system/letter reveal"
+  }
+
+  section chorus-1, lines 9..16 {
+    use "@system/word fly-in"
+  }
+
+  section verse-2, lines 17..24 {
+    build lines 17..24 as square, persist section {
+      scale: 0.5 -> 1.0, 0.25s fixed, ease-out-back
+    }
+  }
+
+  section chorus-2, lines 25..32 {
+    use "@system/line fade"
+  }
+
+  section verse-3, lines 33..40 {
+    use "@system/tracking spread"
+  }
+
+  section bridge-1, lines 41..44 {
+    use "@system/rgb-split"
+  }
+
+  section chorus-3, lines 45..52 {
+    use "@system/scale pop"
+  }
+
+  section verse-4, lines 53..60 {
+    use "the slam"
+    when word[1] of line 53 lands then create ring at word center, lifetime 0.8s
+  }
+
+  section bridge-2, lines 61..64 {
+    use "@system/scanlines"
+  }
+
+  section chorus-4, lines 65..72 {
+    use "@system/flicker"
+  }
+
+  section outro, lines 73..75 {
+    use "@system/word fly-in"
+    when word[1] of line 73 is visible then scale: 1.0 -> 1.1, 0.2s fixed
+  }
+}

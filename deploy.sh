@@ -68,6 +68,8 @@ else
 fi
 
 echo "== smoke test =="
-curl -s http://54.204.96.124:8001/health; echo
-curl -s -o /dev/null -w "upload page: %{http_code}\n" http://54.204.96.124:8001/
-echo "deploy done: http://54.204.96.124:8001/"
+# :8001 is TLS-only now (Caddy on api.casuconsulto.click:8001 ->
+# 127.0.0.1:8002); the old http://<ip>:8001/health is dead.
+curl -s https://api.casuconsulto.click:8001/health; echo
+curl -s -o /dev/null -w "upload page: %{http_code}\n" https://api.casuconsulto.click:8001/
+echo "deploy done: https://api.casuconsulto.click:8001/"

@@ -15,6 +15,13 @@ Endpoints:
   GET  /jobs/{id}/timings   — word timings JSON
   GET  /jobs/{id}/alignment — line alignment JSON
   GET  /jobs/{id}/plan      — staging plan JSON (compiled DSL or default)
+  POST /dsl/validate        — {dsl, seed?, user_id?, guild_id?} ->
+                             always 200 {valid, layers, errors,
+                             warnings, normalized}
+  GET  /prims               — the 10 layer-0 prims with attributes,
+                             defaults, ranges, units, DSL syntax
+  GET  /strategies          — the system library, compiled live from
+                             dsl/system/*.strat (never hardcoded)
 
 Pipeline per job: transcribe (faster-whisper small) -> align lyrics
 -> staging plan (DSL compile when a .play/.strat was given, else the
@@ -28,6 +35,8 @@ import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+from typing import Optional
 
 import worker
 
@@ -40,7 +49,103 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.1.0")
+app = FastAPI(title="kinesys service", version="0.2.0")
+
+# The 10 layer-0 prims (design doc layer 0): one entry each with the
+# attribute's meaning, unit, range, default, and DSL syntax. This is
+# the registry the DSL editor reads — the single source for
+# autocomplete/docs, after the gigglebitch plan's GET
+# /builder/primitives (here it is GET /prims).
+PRIMS = [
+    {"name": "position",
+     "description": "pixel offset from the element's slot; the tween "
+                    "moves the element from the from-offset to the "
+                    "to-offset",
+     "unit": "px (or % of the 1024px frame)",
+     "range": None,
+     "default": "0px -> 0px (no movement)",
+     "duration_default": "fixed 0.3s",
+     "dsl_syntax": "position: y +180px -> 0px, 0.3s fixed, ease-out-cubic"},
+    {"name": "scale",
+     "description": "uniform multiplier on the element's settled size",
+     "unit": "ratio",
+     "range": "> 0 (no cap)",
+     "default": "1.0",
+     "duration_default": "fixed 0.35s",
+     "dsl_syntax": "scale: 1.4 -> 1.0, 0.35s fixed, ease-out-back"},
+    {"name": "rotation",
+     "description": "degrees, about the element centre; a pivot "
+                    "makes it a swing — an external pivot rotates the "
+                    "element about that point",
+     "unit": "deg",
+     "range": None,
+     "default": "0deg",
+     "duration_default": "fixed 0.35s",
+     "dsl_syntax": "rotation: pivot (50%, -120%), -38deg -> 0deg, "
+                   "0.35s fixed, ease-out-back"},
+    {"name": "opacity",
+     "description": "how visible the element is; 0 is invisible, "
+                    "1 is solid",
+     "unit": "ratio 0..1",
+     "range": [0, 1],
+     "default": "1.0",
+     "duration_default": "stretch",
+     "dsl_syntax": "opacity: 0 -> 1, stretch"},
+    {"name": "color",
+     "description": "text colour; the text image is re-rendered "
+                    "through the tween",
+     "unit": "hex #rrggbb or white/black/gold/green/pink/cyan",
+     "range": None,
+     "default": "white",
+     "duration_default": "fixed 0.08s",
+     "dsl_syntax": "color: white -> #00ff66, 0.2s fixed"},
+    {"name": "blur",
+     "description": "gaussian blur radius; a blur-to-sharp entrance "
+                    "snaps into focus",
+     "unit": "px",
+     "range": ">= 0",
+     "default": "0px",
+     "duration_default": "fixed 0.15s",
+     "dsl_syntax": "blur: 8px -> 0px, 0.3s fixed"},
+    {"name": "tracking",
+     "description": "uniform letter spacing; a tracking spread opens "
+                    "the letters up and closes them again",
+     "unit": "px",
+     "range": None,
+     "default": "0px",
+     "duration_default": "stretch",
+     "dsl_syntax": "tracking: 0px -> 26px, stretch"},
+    {"name": "kerning",
+     "description": "spacing for one letter pair (e.g. \"av\"); "
+                    "without a pair it is uniform spacing, i.e. "
+                    "tracking",
+     "unit": "px",
+     "range": None,
+     "default": "0px",
+     "duration_default": "stretch",
+     "dsl_syntax": "kerning: pair \"av\", 0px -> -2px, stretch"},
+    {"name": "skew",
+     "description": "shear angle; strongest at character level",
+     "unit": "deg",
+     "range": None,
+     "default": "0deg",
+     "duration_default": "fixed 0.3s",
+     "dsl_syntax": "skew: -12deg -> 0deg, 0.3s fixed"},
+    {"name": "content",
+     "description": "discrete text substitution — swap the whole text "
+                    "at a time, or replace a substring (morph "
+                    "animates only what changed, char by char; the "
+                    "renderer renders a morph as a swap)",
+     "unit": "text",
+     "range": None,
+     "default": None,
+     "duration_default": "fixed 0.1s",
+     "dsl_syntax": "content: swap to \"text\" | content: replace "
+                   "\"old\" with \"new\" [morph chars]"},
+]
+
+EASINGS = ["linear", "ease_out_quad", "ease_out_cubic",
+           "ease_in_out_cubic", "ease_out_back"]
 
 
 @app.on_event("startup")
@@ -52,7 +157,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.1.0",
+    return {"ok": True, "service": "kinesys", "version": "0.2.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -191,3 +296,93 @@ def get_alignment(job_id: str):
 def get_plan(job_id: str):
     return FileResponse(_job_file(job_id, "plan.json"),
                         media_type="application/json")
+
+
+class ValidateBody(BaseModel):
+    dsl: str
+    seed: Optional[int] = None
+    user_id: Optional[str] = None
+    guild_id: Optional[str] = None
+
+
+def _plan_uses(plan):
+    """All `uses` entries in a compiled plan, top level + sections
+    (+ strategy-level uses when the plan is a strategy)."""
+    out = list(plan.get("uses", []))
+    for section in plan.get("sections", []):
+        out.extend(section.get("uses", []))
+    return out
+
+
+@app.post("/dsl/validate")
+def validate_dsl(body: ValidateBody):
+    """Validate DSL text, after the gigglebitch plan's POST
+    /dsl/validate (§3): always HTTP 200 with {valid, layers, errors,
+    warnings, normalized}; errors are dsl:line:col strings;
+    normalized is the compiled v2 plan JSON.
+
+    Deviation, stated honestly: gigglebitch validates with compile +
+    a 128px dry-run render, but kinesys has no audio or word timings
+    at validate time, so there is no frame dry-run — the check is
+    compile + strategy resolution (unknown @system/ names fail here,
+    @handle/ names warn: they are recorded by the compiler and
+    resolved by the service layer at render time). `seed` is accepted
+    and ignored: compiling a kinesys plan is deterministic. `layers`
+    is the number of sections in a playbook, 1 for a strategy.
+    """
+    from dsl import compile_source, DSLError
+    errors, warnings = [], []
+    try:
+        plan = compile_source(body.dsl, filename="dsl")
+    except DSLError as exc:
+        line, col = exc.line, exc.col
+        where = f"dsl:{line}:{col}" if line is not None else "dsl"
+        return {"valid": False,
+                "layers": 0,
+                "errors": [f"{where}: {exc.message}"],
+                "warnings": [],
+                "normalized": None}
+    for use in _plan_uses(plan):
+        if use.get("namespace") == "handle":
+            warnings.append(
+                f"use \"@{use['strategy']}\" — @handle/ namespaces "
+                "have no registry in this service; resolution is "
+                "deferred to render time")
+    layers = len(plan["sections"]) if plan.get("kind") == "playbook" else 1
+    return {"valid": True, "layers": layers, "errors": [], "warnings":
+            warnings, "normalized": plan}
+
+
+@app.get("/prims")
+def get_prims():
+    """The 10 layer-0 prims with each one's attributes, defaults,
+    ranges, units, and DSL syntax — the single registry source for
+    autocomplete/docs, after the gigglebitch plan's GET
+    /builder/primitives."""
+    return {"prims": PRIMS, "easings": EASINGS,
+            "duration_modes": ["stretch", "fixed"]}
+
+
+@app.get("/strategies")
+def get_strategies():
+    """The system library, compiled live from dsl/system/*.strat on
+    every call — never a hardcoded list, so the endpoint always
+    matches the files on disk."""
+    from dsl import system_library
+    out = []
+    for name, strat in sorted(
+            system_library.list_system_strategies().items()):
+        out.append({
+            "name": name,
+            "version": strat.get("version"),
+            "layout": (strat.get("layout") or {}).get("name"),
+            "default_target": strat.get("default_target"),
+            "moves": [
+                {"attribute": m["attribute"],
+                 "from": m.get("from"), "to": m.get("to"),
+                 "unit": m.get("unit"),
+                 "duration": m.get("duration"),
+                 "easing": m.get("easing")}
+                for m in strat.get("moves", [])],
+        })
+    return {"strategies": out}

@@ -101,10 +101,9 @@ def _run_step(job_id, status, stage, cmd):
 
 def _stage_plan(job_id, status):
     """DSL compile when a .play/.strat was uploaded, else the default
-    staging plan. Slice 1 renders the default fly-in/scale driver
-    either way — no Python renderer consumes v2 plan JSON yet, so a
-    compiled plan is validated + stored, and rendering from it is the
-    next slice. The job status says so plainly."""
+    staging plan. A compiled plan renders through render_plan.py (the
+    generic v2-plan renderer); a job with no plan keeps the default
+    fly-in/scale driver (render_service.py)."""
     status["stage"] = "staging"
     status["status"] = "staging"
     status.setdefault("stages", {})["staging"] = {
@@ -130,23 +129,24 @@ def _stage_plan(job_id, status):
             raise RuntimeError(f"dsl compile failed: {exc}")
         plan["_kinesys"] = {
             "source": src_name,
-            "rendered_with": "default fly-in/scale (slice 1 — "
-            "rendering from a compiled plan is the next slice)",
+            "rendered_with": "render_plan.py (generic v2-plan renderer)",
         }
         with open(os.path.join(job_dir, "plan.json"), "w") as f:
             json.dump(plan, f, indent=1)
         status["plan"] = {"source": src_name, "format": plan.get("format"),
                           "format_version": plan.get("format_version"),
                           "sections": len(plan.get("sections", [])),
-                          "rendered_with": "default fly-in/scale"}
+                          "has_strat": os.path.exists(strat),
+                          "rendered_with": "render_plan"}
     else:
         plan = {"format": "kinetic-staging-plan", "format_version": 2,
                 "strategy": "fly-in-scale",
-                "note": "default staging plan for slice 1: center-stack "
-                        "fly-in + scale tween, one word at a time"}
+                "note": "default staging plan: center-stack fly-in + "
+                        "scale tween, one word at a time"}
         with open(os.path.join(job_dir, "plan.json"), "w") as f:
             json.dump(plan, f, indent=1)
-        status["plan"] = {"source": None, "strategy": "fly-in-scale"}
+        status["plan"] = {"source": None, "strategy": "fly-in-scale",
+                          "rendered_with": "render_service"}
     dt = round(time.time() - t0, 1)
     status["stages"]["staging"]["finished"] = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -195,10 +195,23 @@ def run_job(job_id):
 
         _stage_plan(job_id, status)
 
-        _run_step(job_id, status, "rendering",
-                  [py, os.path.join(PIPELINE, "render_service.py"),
-                   "--words", words, "--alignment", alignment,
-                   "--audio", audio, "--out", video, "--font", FONT])
+        # A job whose plan came from a compiled .play/.strat renders
+        # through the generic v2-plan renderer; a job with no plan
+        # keeps the default fly-in/scale driver.
+        if status.get("plan", {}).get("source"):
+            render_cmd = [py, os.path.join(PIPELINE, "render_plan.py"),
+                          "--words", words, "--alignment", alignment,
+                          "--audio", audio, "--out", video,
+                          "--font", FONT,
+                          "--plan", os.path.join(job_dir, "plan.json")]
+            strat_path = os.path.join(job_dir, "input", "strat.strat")
+            if os.path.exists(strat_path):
+                render_cmd += ["--strat", strat_path]
+        else:
+            render_cmd = [py, os.path.join(PIPELINE, "render_service.py"),
+                          "--words", words, "--alignment", alignment,
+                          "--audio", audio, "--out", video, "--font", FONT]
+        _run_step(job_id, status, "rendering", render_cmd)
         status["video"] = {"bytes": os.path.getsize(video),
                            "path": "video.mp4"}
         status["status"] = "done"

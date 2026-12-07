@@ -1,0 +1,206 @@
+# kinesys service — v2-plan renderer test
+
+date: 2026-12-07
+service: https://api.casuconsulto.click:8001/ (EC2 i-01f8f6bff968aad46,
+Caddy :8001 -> 127.0.0.1:8002, systemd `kinesys.service`), version 0.2.0
+
+## what shipped
+
+- `pipeline/render_plan.py` (new, ~1100 lines) — generic v2-plan
+  renderer: compiled playbook/strategy JSON -> kinetic.py Elements.
+  CLI mirrors render_service.py (`--words --alignment --audio --out
+  --font` plus `--plan` and `--strat`).
+- `pipeline/dsl/` synced to v0.2 — the vendored copy already was v0.2
+  when checked (a parallel sync had landed uncommitted: system/,
+  system_library.py, examples/, updated core files); verified with
+  the test suite, 61/61 pass in both the canonical and vendored
+  copies (`python3 -m unittest dsl.tests.test_dsl`, run from the
+  parent dir so the `dsl` package resolves).
+- `worker.py` — a job whose plan came from a compiled .play/.strat
+  renders through render_plan.py (with `--strat` when one was
+  uploaded); a job with no plan keeps render_service.py.
+  `_stage_plan`'s `rendered_with` marker now says what actually
+  rendered (`render_plan` / `render_service`).
+- `server.py` — POST /dsl/validate, GET /prims, GET /strategies
+  (after the gigglebitch DSL plan §3 + §5). version bumped 0.1.0 ->
+  0.2.0.
+- `deploy.sh` — smoke test now curls
+  https://api.casuconsulto.click:8001/health (:8001 is TLS-only;
+  the old http://<ip>:8001/health is dead).
+
+## jobs (all through the live API, same audio + lyric sheet)
+
+audio: `dj - guest [d64b7c3c-e392-4737-9801-02c4bd055033].mp3`
+(6,420,392 bytes). lyrics: 75 lines extracted from the proven
+dj-guest alignment. play: `dj-guest-v2.play` (11 sections, all 8
+system strategies + a build + the workspace `the slam` + one event
+link + one condition link). strat: `the-slam.strat` (examples copy).
+
+### job 1 — v2 plan: `5a9bc43c0962` — done
+
+| stage | seconds |
+|---|---|
+| transcribing (whisper small int8) | 174.6 |
+| aligning | 0.2 |
+| staging (DSL compile, 11 sections) | 0.0 |
+| rendering (24fps, 1024x1024) | 136.9 |
+
+counts: 649 words, 57 segments, 267.45s, 75 lines — 75 matched,
+0 interp, 0 partial. plan stored: `kinetic-staging-plan` v2, source
+`play.play`, 11 sections, `has_strat: true`,
+`rendered_with: render_plan`. video: 11,049,801 bytes, md5
+`ebfdbbdd75b2f24a9ddab55f78658edb`, ffprobe h264 1024x1024 24fps +
+aac, duration 267.453s. download `GET /jobs/5a9bc43c0962/video` -> 200.
+
+display words: 654/654 matched (local validate run) — display text
+is lyric-sheet tokens, not whisper strings, so the slice-1 casing
+bug is gone ("but" lowercase at 20s, where slice 1 showed "But").
+
+frame checks (12/12 pass — on-screen word cross-checked against the
+job's own word timings; each frame verifies that section's strategy
+signature, not just "a video came out"):
+
+- 20.0s (verse-1, letter reveal): line 1 fully revealed, line 2
+  mid-reveal — "There's a name o", the "o" of "on" half-faded in.
+  letter elements present, entering at slice t0. pass.
+- 60.0s (chorus-1, word fly-in): "I" fading at centre while
+  "don't" flies in from below, mid-handoff. pass.
+- 80.0s (verse-2, build square/persist section): three lyric lines
+  accumulated as bricks in rows, words landing in sung order. pass.
+- 105.0s (chorus-2, line fade): whole lines as units — "Same
+  address, different steps," solid, "Same reflection, different
+  depths," barely visible mid-fade. pass.
+- 130.0s (verse-3, tracking spread): "Sometimes" letters spread
+  wide across the frame at peak tracking. pass.
+- 160.0s (bridge-1, rgb-split): whole lines snapped cyan (#00e5d0)
+  with the micro x-shift — the documented approximation, visibly
+  rendering. pass.
+- 175.0s (chorus-3, scale pop): "next," large centre-stack, popped
+  and settled. pass.
+- 187.6s (verse-4, event link): "And" (word[1] of line 53) mid-slam
+  with the ring from `when word[1] of line 53 lands then create
+  ring` expanding over it, dust motes trailing — the link fired.
+  pass.
+- 195.0s (verse-4, the slam): "somehow," rotated mid-swing (pivot
+  chord approximation) with dust bursting at its corner — the
+  workspace .strat resolved, pivot + create both rendering. pass.
+- 228.0s (bridge-2, scanlines): lines soft/blurred and dimmed — the
+  blur+dim approximation. pass.
+- 240.0s (chorus-4, flicker): lines dim gold — the flicker
+  approximation (see known limitations). pass.
+- 260.0s (outro, word fly-in + condition link): "I'm" centre-stack.
+  pass.
+
+### job 2 — no .play regression: `619b5d18d131` — done
+
+transcribing 172.2s, aligning 0.2, staging 0.0, rendering 144.9s.
+`rendered_with: render_service`. video 13,189,827 bytes, md5
+`6e755e7e64699c5c111b13fb277706d6` — **byte-identical to the slice-1
+video**. the default driver is untouched.
+
+### job 3 — bad .play: `6de96145922a` — failed (correctly)
+
+failed at staging after transcribe+align, with a clean error and no
+500: `dsl compile failed: play.play:3:5: unknown system strategy
+"nope" -- the system library has: flicker, letter reveal, line fade,
+rgb-split, scale pop, scanlines, tracking spread, word fly-in`.
+video endpoint -> 409.
+
+## endpoints (live)
+
+- POST /dsl/validate, good .play -> HTTP 200, valid:true, layers:1,
+  normalized.kind:"playbook". bad .play -> HTTP 200, valid:false,
+  errors:["dsl:3:5: unknown system strategy \"nope\" -- ..."].
+  @handle/ use -> valid:true with a warning that resolution is
+  deferred to render time. deviation from the gigglebitch plan,
+  documented in the endpoint docstring: no 128px dry-run render —
+  kinesys has no audio/timings at validate time, so the check is
+  compile + strategy resolution. `seed` is accepted and ignored
+  (compiling is deterministic).
+- GET /prims -> 10 prims (position, scale, rotation, opacity, color,
+  blur, tracking, kerning, skew, content) with attributes, defaults,
+  ranges, units, DSL syntax, plus the easings and duration modes.
+- GET /strategies -> 8 system strategies, compiled live from
+  dsl/system/*.strat (flicker, letter reveal, line fade, rgb-split,
+  scale pop, scanlines, tracking spread, word fly-in) with layouts
+  and prims.
+- regression: https://api.casuconsulto.click/ still returns 200
+  (gigglebitch API untouched); kinesys /health returns version 0.2.0.
+
+## coverage matrix (v0.2 feature -> status)
+
+implemented: sections by line range and by time window; song-wide
+uses/moves/directives/links; strategy-level uses (recursive, depth
+5); unqualified use (workspace .strat first, then system);
+@system/ use; bare sugar names (compiler normalises them to uses);
+named prims / named invocations + links; condition links (attribute
+threshold solved by sampling the tween schedule, is visible/hidden);
+prims position/scale/rotation/opacity/color/blur/tracking/skew;
+kerning pair from 0 (multiplier ramp) and kerning without a pair
+(falls back to tracking); content swap to text and replace (morph
+renders as a swap); rotation pivot, external (chord approximation);
+create text/dust/ring; build square/grid/row with persist
+section/song/phrase; layouts line/center-stack/structure;
+granularities word/line/char/phrase/block/element/section; palette
+colours (colours[0] oz/solo, colours[1] aux); stagger (words/lines;
+letters via partition_times); hold (no-op — values persist);
+on-block targets (compiler folds them into moves); version pins
+(mismatch is an error); display text from lyric tokens; uncovered
+words fall back to the default fly-in/scale driver.
+errors (clear message, job fails, never a silent wrong render):
+@handle/ use (no registry); build arc/column; layout pun (needs an
+asset); create svg/formula; content swap to asset; kerning pair with
+a nonzero from; unknown @system/ strategy (compiler); unknown
+strategy / version mismatch; link condition that never becomes true;
+link naming something out of scope.
+approximations (honest, per the spec): rgb-split / scanlines /
+flicker render their layer-0 prim definitions, not the real effect.
+
+## design decisions taken here (brief didn't cover)
+
+- an element is identified by (granularity, unit); the FIRST layout
+  to claim a unit wins its slot and later strategies add prims to
+  the same element (prims compose, layouts don't duplicate text). a
+  note is printed when a later layout differs. build bricks are the
+  exception: they are separate elements, so a word can be both a
+  strategy element and a brick when the plan asks for both.
+- a strategy's create fires once per unit in its scope, at the
+  unit's start (so the slam's dust fires per word); a section's
+  create fires once at the section start; a link's create fires at
+  the trigger time.
+- `lands` = element enter + its earliest entry tween's duration.
+  a named invocation's lands = its first word start + 0.3s.
+- a bare `word[n]` target with no line means the nth word of every
+  line in scope; a link action prim with a bare granularity target
+  applies to the trigger element(s).
+- position `%` offsets are % of the 1024px frame; pivot `%` is % of
+  the element image (origin top-left).
+- a word/line element is invisible before its first tween; a letter
+  with no opacity tween is opaque (created at 0.0, fixed post-pass).
+
+## known limitations (honest)
+
+- flicker as written in dsl/system/flicker.strat dips opacity 1 ->
+  0.2 + gold over 0.05s and never comes back — the comment says
+  "down to near-invisible and back", but the .strat has no return
+  move, so words hold dim gold for the rest of the section. the
+  renderer is faithful to the .strat; the .strat is the thing to fix
+  if a blink-and-return is wanted.
+- rgb-split/scanlines/flicker are approximations (spec says so);
+  true channel-split / scanline overlays / seeded flicker still need
+  renderer support.
+- a bad .play still pays the full transcribe (~160-175s) before
+  staging fails — the pipeline order is transcribe -> align ->
+  stage. validating the .play at upload time (POST /jobs) would fail
+  fast; that's a next-slice item.
+- time-only sections were compiled and resolved in code but not
+  exercised by a live job (the test playbook uses line ranges only).
+- the 20-layer-style cap question doesn't apply here (no cap in the
+  kinesys DSL); element counts grow with letters + dust (this job:
+  1764 elements locally) and render time held at ~137s.
+
+## collateral
+
+- gigglebitch API (:8000) untouched; both systemd services active.
+- local test artefacts (not in the repo): /tmp/kinesys-v2-test/
+  (video, timings, alignment, plan, frames).
