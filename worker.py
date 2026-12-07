@@ -163,6 +163,60 @@ def _stage_plan(job_id, status):
     _write_status(job_id, status)
 
 
+def _transcribe_via_groq(job_id, status, audio, words, lyrics_text,
+                         audio_sha):
+    """Try the Groq path. Returns True when words.json was written
+    from a Groq response (stage marked, source groq); False when
+    Groq was skipped or failed — the caller falls back to local
+    transcribe. Groq never fails a job. No prompt is sent to Groq
+    (the lyric prompt makes it hallucinate — see
+    pipeline/groq_transcribe.py); lyrics_text is only checked here
+    so an unreadable lyric sheet still fails loudly via the local
+    path instead of producing timings for a job that cannot align."""
+    try:
+        from groq_transcribe import (GroqError, groq_api_key,
+                                     transcribe_via_groq)
+    except Exception as exc:  # noqa: BLE001 — groq must never fail a job
+        _log(job_id, f"--- groq unavailable ({exc}); "
+                     "falling back to local transcribe ---\n")
+        return False
+    if not groq_api_key():
+        _log(job_id, "--- groq skipped: GROQ_API_KEY is not set; "
+                     "falling back to local transcribe ---\n")
+        return False
+    if lyrics_text is None:
+        _log(job_id, "--- groq skipped: lyrics unreadable; "
+                     "falling back to local transcribe ---\n")
+        return False
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    status["stage"] = "transcribing"
+    status["status"] = "transcribing"
+    status.setdefault("stages", {})["transcribing"] = {"started": now}
+    _write_status(job_id, status)
+    t0 = time.time()
+    try:
+        result = transcribe_via_groq(audio)
+    except GroqError as exc:
+        _log(job_id, f"--- groq transcribe failed ({exc}); "
+                     "falling back to local transcribe ---\n")
+        return False
+    except Exception as exc:  # noqa: BLE001 — any surprise is a fallback
+        _log(job_id, f"--- groq transcribe failed unexpectedly ({exc}); "
+                     "falling back to local transcribe ---\n")
+        return False
+    dt = round(time.time() - t0, 1)
+    with open(words, "w") as f:
+        json.dump(result, f, indent=1)
+    status["stages"]["transcribing"].update({
+        "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "seconds": dt, "cached": False, "source": "groq",
+        "model": result.get("model"), "sha256": audio_sha})
+    _write_status(job_id, status)
+    _log(job_id, f"--- transcribing: groq {result.get('model')} "
+                 f"{len(result.get('words', []))} words in {dt}s ---\n")
+    return True
+
+
 def _transcribe_fresh(job_id, status, audio, lyrics, words, py):
     _run_step(job_id, status, "transcribing",
               [py, os.path.join(PIPELINE, "transcribe_upload.py"),
@@ -196,6 +250,7 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
     audio_sha = job.get("audio_sha256")
     if not audio_sha:
         audio_sha = sha256_file(audio)
+    lyrics_text = None
     try:
         with open(lyrics, encoding="utf-8") as fh:
             lyrics_text = fh.read()
@@ -206,13 +261,14 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
         _log(job_id, f"--- transcription cache lookup failed ({exc}); "
                      "transcribing fresh ---\n")
         cached_text, cached_from, prompt_sha = None, None, None
+        lyrics_text = None
     if cached_text is not None:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         status["stage"] = "transcribing"
         status["status"] = "transcribing"
         status.setdefault("stages", {})["transcribing"] = {
             "started": now, "finished": now, "seconds": 0,
-            "cached": True, "sha256": audio_sha,
+            "cached": True, "source": "cache", "sha256": audio_sha,
             "cached_from_job": cached_from}
         _write_status(job_id, status)
         with open(words, "w") as f:
@@ -221,10 +277,13 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
                      f"{audio_sha[:12]}... (from job {cached_from}); "
                      "skipped, 0s ---\n")
         return
-    _transcribe_fresh(job_id, status, audio, lyrics, words, py)
-    status["stages"]["transcribing"]["cached"] = False
-    status["stages"]["transcribing"]["sha256"] = audio_sha
-    _write_status(job_id, status)
+    if not _transcribe_via_groq(job_id, status, audio, words,
+                                lyrics_text, audio_sha):
+        _transcribe_fresh(job_id, status, audio, lyrics, words, py)
+        status["stages"]["transcribing"]["cached"] = False
+        status["stages"]["transcribing"]["source"] = "local"
+        status["stages"]["transcribing"]["sha256"] = audio_sha
+        _write_status(job_id, status)
     if prompt_sha is not None:
         try:
             with open(words, encoding="utf-8") as f:

@@ -7,6 +7,10 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/kinesys
 Environment=KINESYS_DATA_DIR=/home/ubuntu/kinesys/data
+# GROQ_API_KEY lives in /home/ubuntu/kinesys/.env (chmod 600, never
+# in the repo). The "-" prefix makes the file optional: the service
+# starts without it and transcribes locally until the key is placed.
+EnvironmentFile=-/home/ubuntu/kinesys/.env
 ExecStart=/home/ubuntu/kinesys/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002
 Restart=on-failure
 RestartSec=5
