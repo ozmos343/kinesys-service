@@ -27,7 +27,14 @@ Pipeline per job: transcribe (faster-whisper small) -> align lyrics
 -> staging plan (DSL compile when a .play/.strat was given, else the
 default fly-in/scale plan) -> render frames -> mux 1024x1024 h264.
 See worker.py and pipeline/. Jobs run one at a time on the box.
+
+Transcription cache (Dec 7, 2026): the uploaded audio is SHA256'd
+while it streams to disk and the hash is stored in job.json. The
+worker looks the hash up in data/transcriptions.db (see
+pipeline/transcription_cache.py) and skips re-transcribing an audio
+it has already done — the same audio always yields the same timings.
 """
+import hashlib
 import json
 import os
 import time
@@ -49,7 +56,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.2.0")
+app = FastAPI(title="kinesys service", version="0.3.0")
 
 # The 10 layer-0 prims (design doc layer 0): one entry each with the
 # attribute's meaning, unit, range, default, and DSL syntax. This is
@@ -157,7 +164,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.2.0",
+    return {"ok": True, "service": "kinesys", "version": "0.3.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -200,6 +207,7 @@ async def create_job(
     try:
         audio_path = os.path.join(input_dir, "audio" + audio_ext)
         size = 0
+        hasher = hashlib.sha256()
         with open(audio_path, "wb") as f:
             while True:
                 chunk = await audio.read(1024 * 1024)
@@ -208,6 +216,7 @@ async def create_job(
                 size += len(chunk)
                 if size > MAX_AUDIO_BYTES:
                     raise HTTPException(400, "audio over 100MB cap")
+                hasher.update(chunk)
                 f.write(chunk)
         if size == 0:
             raise HTTPException(400, "audio file is empty")
@@ -230,6 +239,7 @@ async def create_job(
         job = {"id": job_id, "title": job_title,
                "audio_file": "audio" + audio_ext,
                "audio_bytes": size,
+               "audio_sha256": hasher.hexdigest(),
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                            time.gmtime())}
         with open(os.path.join(job_dir, "job.json"), "w") as f:

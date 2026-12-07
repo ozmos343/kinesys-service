@@ -16,6 +16,15 @@ the rest wait in a FIFO queue. If the service restarts, any job left
 in a non-terminal stage is marked failed with "service restarted"
 rather than left stuck — a re-queue pass is a next-slice item.
 
+Transcription cache (Dec 7, 2026): before transcribing, the worker
+looks the audio's SHA256 (+ the initial-prompt hash, since whisper
+is seeded from the lyrics) up in data/transcriptions.db. On a hit
+it writes the stored words.json verbatim and marks the transcribing
+stage cached with 0s — the same audio always yields the same
+timings, which is what the proof test needed. On a miss it
+transcribes as before and stores the result. A cache failure of any
+kind falls through to transcribing; it never fails a job.
+
 Each pipeline step runs as a subprocess under the same Python that
 runs this worker (the venv has faster-whisper + PIL), so a crash in
 one step cannot take the server down. The DSL compile runs in-process
@@ -154,6 +163,84 @@ def _stage_plan(job_id, status):
     _write_status(job_id, status)
 
 
+def _transcribe_fresh(job_id, status, audio, lyrics, words, py):
+    _run_step(job_id, status, "transcribing",
+              [py, os.path.join(PIPELINE, "transcribe_upload.py"),
+               "--mp3", audio, "--lyrics", lyrics, "--out", words])
+
+
+def _transcribe(job_id, status, job, audio, lyrics, words, py):
+    """Transcribe, or reuse the cached transcription for this audio.
+
+    Key is (audio_sha256, prompt_sha256): the audio hash comes from
+    job.json (computed at upload; older jobs without it get hashed
+    from disk) and the prompt hash from the lyric sheet, because
+    whisper is seeded from the lyrics. On a hit the stored words.json
+    is written verbatim — the timings file is byte-identical to the
+    job that transcribed it — and the stage is marked cached with 0s,
+    not faked timings. On a miss the job transcribes as before and
+    the result is stored. Any cache failure falls through to a fresh
+    transcribe; it never fails the job.
+    """
+    try:
+        from transcription_cache import (default_db_path, lookup_raw,
+                                         prompt_sha256, sha256_file,
+                                         store as cache_store)
+        from transcribe_upload import clean_prompt
+    except Exception as exc:  # noqa: BLE001 — cache must never fail a job
+        _log(job_id, f"--- transcription cache unavailable ({exc}); "
+                     "transcribing fresh ---\n")
+        _transcribe_fresh(job_id, status, audio, lyrics, words, py)
+        return
+    db_path = default_db_path()
+    audio_sha = job.get("audio_sha256")
+    if not audio_sha:
+        audio_sha = sha256_file(audio)
+    try:
+        with open(lyrics, encoding="utf-8") as fh:
+            lyrics_text = fh.read()
+        prompt_sha = prompt_sha256(clean_prompt(lyrics_text))
+        cached_text, cached_from = lookup_raw(db_path, audio_sha,
+                                              prompt_sha)
+    except Exception as exc:  # noqa: BLE001 — cache must never fail a job
+        _log(job_id, f"--- transcription cache lookup failed ({exc}); "
+                     "transcribing fresh ---\n")
+        cached_text, cached_from, prompt_sha = None, None, None
+    if cached_text is not None:
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        status["stage"] = "transcribing"
+        status["status"] = "transcribing"
+        status.setdefault("stages", {})["transcribing"] = {
+            "started": now, "finished": now, "seconds": 0,
+            "cached": True, "sha256": audio_sha,
+            "cached_from_job": cached_from}
+        _write_status(job_id, status)
+        with open(words, "w") as f:
+            f.write(cached_text)
+        _log(job_id, "--- transcribing: cache hit sha256="
+                     f"{audio_sha[:12]}... (from job {cached_from}); "
+                     "skipped, 0s ---\n")
+        return
+    _transcribe_fresh(job_id, status, audio, lyrics, words, py)
+    status["stages"]["transcribing"]["cached"] = False
+    status["stages"]["transcribing"]["sha256"] = audio_sha
+    _write_status(job_id, status)
+    if prompt_sha is not None:
+        try:
+            with open(words, encoding="utf-8") as f:
+                raw = f.read()
+            ok = cache_store(db_path, audio_sha, prompt_sha, raw,
+                             source_filename=job.get("audio_file"),
+                             audio_bytes=job.get("audio_bytes"),
+                             source_job_id=job_id)
+        except Exception as exc:  # noqa: BLE001 — storing must not fail a job
+            _log(job_id, "--- transcription cache store failed: "
+                         f"{exc} ---\n")
+        else:
+            _log(job_id, f"--- transcription cached: {ok} "
+                         f"sha256={audio_sha[:12]}... ---\n")
+
+
 def run_job(job_id):
     job_dir = _job_dir(job_id)
     status = read_status(job_id)
@@ -168,9 +255,7 @@ def run_job(job_id):
         video = os.path.join(job_dir, "video.mp4")
         py = sys.executable
 
-        _run_step(job_id, status, "transcribing",
-                  [py, os.path.join(PIPELINE, "transcribe_upload.py"),
-                   "--mp3", audio, "--lyrics", lyrics, "--out", words])
+        _transcribe(job_id, status, job, audio, lyrics, words, py)
         wd = json.load(open(words))
         status["counts"] = {"words": len(wd["words"]),
                             "segments": len(wd["segments"]),
