@@ -5,18 +5,21 @@ Slice 1 (Dec 7, 2026): one user, one track, end to end. No login
 
 ## shape decision
 
-**EC2-direct FastAPI on port 8001** (`http://54.204.96.124:8001/`),
+**FastAPI behind Caddy TLS on api.casuconsulto.click:8001**
+(`https://api.casuconsulto.click:8001/`), uvicorn on internal
+127.0.0.1:8002,
 systemd `kinesys.service` on the AWS box. Why this shape and not
 the alternatives:
 
 - **Vercel API routes proxying to EC2** — rejected. Uploads through
   Vercel serverless hit body-size limits and function timeouts, and a
   render takes minutes. The playground stays on Vercel untouched.
-- **A subdomain / Caddy route** — rejected for this slice. It needs
-  DNS (out of scope) and Caddy already serves the gigglebitch API
-  (`api.casuconsulto.click` -> :8000); touching its config risks the
-  live API. TLS for the service is a next-slice item (needs a
-  hostname + Caddy route, i.e. DNS).
+- **A subdomain / Caddy route** — done Dec 7, 2026. `api.casuconsulto.click`
+  already pointed at the box and Caddy already held a valid cert for it,
+  so the route was just a new Caddy block (`https://api.casuconsulto.click:8001`
+  -> 127.0.0.1:8002) with the service moved to the internal port first.
+  The gigglebitch API (`api.casuconsulto.click` -> :8000 on 443) was
+  untouched and verified still healthy after the reload.
 - **EC2-direct on its own port** — the gigglebitch API already runs
   this way (:8000, http). Same pattern, isolated port, nothing shared.
 
@@ -78,7 +81,7 @@ kinesys-service/
     transcribe_upload.py / align_upload.py / render_service.py
     dsl/               — DSL v0.1 parser+compiler (verbatim)
   static/index.html    — upload page (drag-and-drop, no login UI)
-  kinesys.service      — systemd unit (uvicorn :8001)
+  kinesys.service      — systemd unit (uvicorn 127.0.0.1:8002)
   deploy.sh            — rsync + remote setup + SG + smoke test
   data/                — job dirs (gitignored, lives on the box)
 ```

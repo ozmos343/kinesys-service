@@ -7,7 +7,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/kinesys
 Environment=KINESYS_DATA_DIR=/home/ubuntu/kinesys/data
-ExecStart=/home/ubuntu/kinesys/venv/bin/uvicorn server:app --host 0.0.0.0 --port 8001
+ExecStart=/home/ubuntu/kinesys/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002
 Restart=on-failure
 RestartSec=5
 
