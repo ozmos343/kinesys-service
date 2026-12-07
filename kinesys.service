@@ -1,0 +1,15 @@
+[Unit]
+Description=kinesys service — upload a track, get a lyric video
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kinesys
+Environment=KINESYS_DATA_DIR=/home/ubuntu/kinesys/data
+ExecStart=/home/ubuntu/kinesys/venv/bin/uvicorn server:app --host 0.0.0.0 --port 8001
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

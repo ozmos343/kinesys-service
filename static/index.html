@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kinesys — upload a track, get a lyric video</title>
+<style>
+  * { box-sizing: border-box; }
+  body { background: #050505; color: #e8e8e8; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 24px 16px 64px; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 28px; margin: 0 0 4px; letter-spacing: .02em; }
+  h1 .k { color: #00ff66; }
+  p.sub { color: #888; margin: 0 0 24px; }
+  label { display: block; font-size: 13px; color: #aaa; margin: 18px 0 6px; }
+  input[type=text] { width: 100%; background: #111; border: 1px solid #333; color: #e8e8e8; padding: 10px 12px; font-size: 15px; border-radius: 6px; }
+  .drop { border: 2px dashed #333; border-radius: 8px; padding: 28px 16px; text-align: center; color: #888; cursor: pointer; transition: border-color .15s, background .15s; }
+  .drop.over { border-color: #00ff66; background: #00ff66; color: #050505; }
+  .drop.has { border-color: #00ff66; border-style: solid; color: #e8e8e8; }
+  .drop .name { color: #00ff66; font-weight: 600; }
+  .drop.over .name { color: #050505; }
+  .drop input { display: none; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  button { width: 100%; margin-top: 24px; padding: 14px; font-size: 16px; font-weight: 700; background: #00ff66; color: #050505; border: 0; border-radius: 8px; cursor: pointer; }
+  button:disabled { background: #222; color: #666; cursor: default; }
+  #status { margin-top: 28px; border-top: 1px solid #222; padding-top: 20px; display: none; }
+  #status h2 { font-size: 16px; margin: 0 0 8px; }
+  #status .stage { color: #00e5d0; }
+  #status .err { color: #ff00c8; white-space: pre-wrap; }
+  #status dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; font-size: 14px; color: #aaa; margin: 12px 0; }
+  #status dt { color: #666; }
+  #status a { color: #00ff66; }
+  .note { margin-top: 32px; font-size: 13px; color: #666; line-height: 1.5; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="k">kinesys</span> — lyric video service</h1>
+  <p class="sub">upload a track + its lyric sheet. you get a kinetic typography video back: 1024×1024, words flying in as they're sung.</p>
+
+  <form id="form">
+    <label for="title">title (optional — defaults to the audio filename)</label>
+    <input type="text" id="title" name="title" placeholder="dj - guest">
+
+    <label>audio — mp3, wav, m4a, flac, ogg (max 100MB)</label>
+    <div class="drop" id="drop-audio" tabindex="0">
+      <span class="hint">drop audio here, or click to browse</span>
+      <input type="file" id="audio" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus">
+    </div>
+
+    <label>lyric sheet — plain text, one sung line per line. [bracket] lines are section markers (skipped); [voice 1] / [voice 2] split two voices</label>
+    <div class="drop" id="drop-lyrics" tabindex="0">
+      <span class="hint">drop lyrics here, or click to browse</span>
+      <input type="file" id="lyrics" accept=".txt,.md,text/plain">
+    </div>
+
+    <div class="row">
+      <div>
+        <label>.play file (optional — a dsl playbook)</label>
+        <div class="drop" id="drop-play" tabindex="0">
+          <span class="hint">drop .play here, or click</span>
+          <input type="file" id="play" accept=".play">
+        </div>
+      </div>
+      <div>
+        <label>.strat file (optional — a dsl strategy)</label>
+        <div class="drop" id="drop-strat" tabindex="0">
+          <span class="hint">drop .strat here, or click</span>
+          <input type="file" id="strat" accept=".strat">
+        </div>
+      </div>
+    </div>
+
+    <button type="submit" id="submit" disabled>render my video</button>
+  </form>
+
+  <div id="status">
+    <h2>job <span id="jobid"></span> — <span class="stage" id="stage"></span></h2>
+    <dl id="facts"></dl>
+    <p id="err" class="err"></p>
+    <p id="links"></p>
+  </div>
+
+  <p class="note">slice 1: one job at a time on the box, so a render takes a few minutes (whisper timings + 24fps frames). the video renders with the default fly-in/scale strategy — if you attach a .play/.strat it gets compiled and stored, and rendering from it comes in the next slice. no account needed yet.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const files = { audio: null, lyrics: null, play: null, strat: null };
+
+function wireDrop(dropId, inputId, key) {
+  const drop = $(dropId), input = $(inputId);
+  const show = () => {
+    const f = files[key];
+    drop.classList.toggle('has', !!f);
+    drop.querySelector('.hint').innerHTML = f
+      ? 'file: <span class="name"></span>'
+      : drop.dataset.hint;
+    if (f) drop.querySelector('.name').textContent = f.name + ' (' + Math.round(f.size / 1024) + ' KB)';
+    $('submit').disabled = !(files.audio && files.lyrics);
+  };
+  drop.dataset.hint = drop.querySelector('.hint').innerHTML;
+  drop.addEventListener('click', () => input.click());
+  drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+  input.addEventListener('change', () => { files[key] = input.files[0] || null; show(); });
+  ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', e => {
+    const f = e.dataTransfer.files[0];
+    if (f) { files[key] = f; show(); }
+  });
+}
+wireDrop('drop-audio', 'audio', 'audio');
+wireDrop('drop-lyrics', 'lyrics', 'lyrics');
+wireDrop('drop-play', 'play', 'play');
+wireDrop('drop-strat', 'strat', 'strat');
+
+let pollTimer = null;
+async function poll(id) {
+  const r = await fetch('/jobs/' + id);
+  const j = await r.json();
+  $('jobid').textContent = id;
+  $('stage').textContent = j.status + (j.stage && j.stage !== j.status ? ' — ' + j.stage : '');
+  const facts = [];
+  if (j.counts) {
+    if (j.counts.words) facts.push(['words timed', j.counts.words]);
+    if (j.counts.lines) facts.push(['lyric lines', j.counts.lines + ' (' + (j.counts.matched || 0) + ' matched, ' + (j.counts.interp || 0) + ' interpolated)']);
+    if (j.counts.duration) facts.push(['duration', j.counts.duration + 's']);
+  }
+  if (j.plan) facts.push(['staging plan', j.plan.source ? j.plan.source + ' (compiled, stored)' : (j.plan.strategy || 'default')]);
+  if (j.video) facts.push(['video', Math.round(j.video.bytes / 1024 / 1024 * 10) / 10 + ' MB']);
+  $('facts').innerHTML = facts.map(([k, v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
+  $('err').textContent = j.error ? 'failed: ' + j.error : '';
+  $('links').innerHTML = j.status === 'done'
+    ? '<a href="/jobs/' + id + '/video" download>download video (mp4)</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/timings">timings</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/alignment">alignment</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/plan">plan</a>'
+    : '';
+  if (j.status === 'done' || j.status === 'failed') { clearInterval(pollTimer); pollTimer = null; }
+}
+
+$('form').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!files.audio || !files.lyrics) return;
+  const fd = new FormData();
+  fd.append('audio', files.audio);
+  fd.append('lyrics', files.lyrics);
+  if (files.play) fd.append('play', files.play);
+  if (files.strat) fd.append('strat', files.strat);
+  const t = $('title').value.trim();
+  if (t) fd.append('title', t);
+  $('submit').disabled = true;
+  $('submit').textContent = 'uploading…';
+  try {
+    const r = await fetch('/jobs', { method: 'POST', body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || ('upload failed: ' + r.status));
+    $('status').style.display = 'block';
+    $('submit').textContent = 'render my video';
+    poll(j.job_id);
+    pollTimer = setInterval(() => poll(j.job_id), 5000);
+  } catch (err) {
+    $('status').style.display = 'block';
+    $('stage').textContent = 'upload failed';
+    $('err').textContent = String(err.message || err);
+    $('submit').disabled = false;
+    $('submit').textContent = 'render my video';
+  }
+});
+</script>
+</body>
+</html>

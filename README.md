@@ -1,0 +1,116 @@
+# kinesys service — upload a track, get a lyric video back
+
+Slice 1 (Dec 7, 2026): one user, one track, end to end. No login
+(Discord OAuth is a later slice), no community features.
+
+## shape decision
+
+**EC2-direct FastAPI on port 8001** (`http://54.204.96.124:8001/`),
+systemd `kinesys.service` on the AWS box. Why this shape and not
+the alternatives:
+
+- **Vercel API routes proxying to EC2** — rejected. Uploads through
+  Vercel serverless hit body-size limits and function timeouts, and a
+  render takes minutes. The playground stays on Vercel untouched.
+- **A subdomain / Caddy route** — rejected for this slice. It needs
+  DNS (out of scope) and Caddy already serves the gigglebitch API
+  (`api.casuconsulto.click` -> :8000); touching its config risks the
+  live API. TLS for the service is a next-slice item (needs a
+  hostname + Caddy route, i.e. DNS).
+- **EC2-direct on its own port** — the gigglebitch API already runs
+  this way (:8000, http). Same pattern, isolated port, nothing shared.
+
+## endpoints
+
+| method | path | what |
+|---|---|---|
+| GET | `/` | upload page (drag-and-drop + picker) |
+| GET | `/health` | `{"ok": true, ...}` |
+| POST | `/jobs` | multipart: `audio` (required), `lyrics` (required), `play` (.play, optional), `strat` (.strat, optional), `title` (optional) -> 202 `{"job_id", "status": "queued"}` |
+| GET | `/jobs` | list of jobs |
+| GET | `/jobs/{id}` | status (stage, counts, plan, error) |
+| GET | `/jobs/{id}/video` | finished mp4 (409 until done) |
+| GET | `/jobs/{id}/timings` | word timings JSON |
+| GET | `/jobs/{id}/alignment` | line alignment JSON |
+| GET | `/jobs/{id}/plan` | staging plan JSON |
+
+## pipeline per job
+
+1. **transcribe** — `pipeline/transcribe_upload.py`: ffmpeg decode to
+   16kHz mono wav, faster-whisper **small** int8 CPU, `initial_prompt`
+   seeded from the uploaded lyrics, `vad_filter=False`,
+   `word_timestamps=True`. Timings only — whisper's words are never
+   trusted. (Standalone version of the proven `transcribe_track.py`;
+   no Suno DB involved.)
+2. **align** — `pipeline/align_upload.py`: the uploaded lyric sheet
+   parsed into sung lines (blank lines skipped, `[tags]` are section
+   markers, `[voice 1]`/`[voice 2]` split oz/aux, otherwise one
+   `solo` voice), difflib SequenceMatcher against whisper tokens,
+   same interpolation + polish as the proven `align.py`. The generic
+   aligner reproduces the proven dj-guest alignment exactly
+   (75 lines, 74 matched / 1 interp, zero diffs).
+3. **stage** — if a `.play`/`.strat` was uploaded, the DSL v0.1
+   compiler (`pipeline/dsl/`, verbatim) compiles it to v2 plan JSON
+   and stores it. **Slice 1 renders the default fly-in/scale driver
+   either way** — no Python renderer consumes v2 plan JSON yet, so
+   rendering from a compiled plan is the next slice. The job status
+   says so plainly.
+4. **render** — `pipeline/render_service.py`: generic version of the
+   proven `render_flyin_scale.py` (demo_song, 9/9 frame checks):
+   center-stack fly-in + scale tween, one word at a time, 0.3s fixed
+   IN, voice colors oz white / aux gold / solo white. Frames piped
+   to ffmpeg: **1024×1024, h264 crf 20, aac 192k** — the same output
+   spec as the proven renders.
+
+Jobs run **one at a time** (the t3.micro has 909Mi RAM; whisper
+small needs the 2GB swapfile `deploy.sh` creates). The rest wait in
+a FIFO queue. A service restart marks interrupted jobs failed
+rather than leaving them stuck.
+
+## layout
+
+```
+kinesys-service/
+  server.py            — FastAPI app (routes only)
+  worker.py            — job queue + pipeline orchestration
+  pipeline/
+    kinetic.py         — layer-0 renderer (verbatim, proven Dec 4)
+    transcribe_upload.py / align_upload.py / render_service.py
+    dsl/               — DSL v0.1 parser+compiler (verbatim)
+  static/index.html    — upload page (drag-and-drop, no login UI)
+  kinesys.service      — systemd unit (uvicorn :8001)
+  deploy.sh            — rsync + remote setup + SG + smoke test
+  data/                — job dirs (gitignored, lives on the box)
+```
+
+## deploy
+
+```bash
+./deploy.sh   # from the VM; needs ~/.ssh/bouncer-aws.pem + the awscli venv
+```
+
+## limits (slice 1, honest)
+
+- http only, no TLS; the box IP is the URL.
+- one job at a time; a 4.5-minute track takes ~10–20 minutes wall
+  clock (transcribe + 24fps render on 2 vCPU).
+- audio cap 100MB; mp3/wav/m4a/flac/ogg/aac/opus.
+- default fly-in/scale render only — a compiled `.play`/`.strat`
+  is validated + stored, not rendered from yet.
+- no auth, no per-user anything: anyone with the URL can submit
+  and list jobs. Discord OAuth is the next slice.
+- jobs are not retried after a restart (marked failed, resubmit).
+```
+
+## next slice (not this one)
+
+- render from the compiled v2 plan JSON (generic v2 renderer),
+  so `.play`/`.strat` uploads actually drive the video.
+- Discord OAuth login + per-user jobs.
+- TLS via a hostname + Caddy route (needs DNS).
+- the interface oz is imagining (he hasn't described it yet — do
+  not invent it).
+- faster renders (bigger box, or `-preset veryfast` if quality
+  holds), job retry after restart, retention/cleanup policy.
+```
+
