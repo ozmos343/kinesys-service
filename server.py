@@ -40,14 +40,15 @@ worker looks the hash up in data/transcriptions.db (see
 pipeline/transcription_cache.py) and skips re-transcribing an audio
 it has already done — the same audio always yields the same timings.
 """
+import asyncio
 import hashlib
 import json
 import os
 import time
 import uuid
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
 
@@ -62,7 +63,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.5.0")
+app = FastAPI(title="kinesys service", version="0.6.0")
 
 # The 10 layer-0 prims (design doc layer 0): one entry each with the
 # attribute's meaning, unit, range, default, and DSL syntax. This is
@@ -170,8 +171,178 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.5.0",
+    return {"ok": True, "service": "kinesys", "version": "0.6.0",
             "queue": worker._job_queue.qsize()}
+
+
+# ---- Pubsub: SSE event stream + cache reads (Dec 7, 2026) ----
+#
+# The WhisperX align step runs on the VM, not the box: the box
+# cannot reach the VM (no ingress — the tunnel takes no inbound
+# connections), but the VM can reach the box. So the VM opens a
+# persistent connection OUT to this endpoint and the box streams
+# events down it (SSE, not websockets: one-way, plain HTTP, and the
+# VM acts back over the regular API). The subscriber runs the
+# WhisperX model and returns finished aligned timings; the box
+# owns the guard, the merge, and the storage (see
+# pipeline/transcription_cache.py).
+#
+# Events live in a durable sqlite log (events table), not memory:
+# a subscriber resubscribing with Last-Event-ID (header or
+# ?last_event_id=) gets every event it missed, and a service
+# restart does not lose the log. The stream also carries a
+# heartbeat comment so proxies do not kill an idle connection.
+# Caddy must not buffer this route (flush_interval -1 on the :8001
+# reverse_proxy block) or events stall behind the proxy buffer.
+
+def _cache_db_path():
+    from transcription_cache import default_db_path
+    return default_db_path()
+
+
+@app.get("/events")
+async def events(request: Request, last_event_id: int = 0):
+    """Stream transcription-cached events as SSE. `last_event_id`
+    (query param, or the Last-Event-ID header a browser sends on
+    reconnect) replays every missed event first, then the stream
+    stays open and pushes new events as they land."""
+    header_id = request.headers.get("last-event-id")
+    if header_id is not None:
+        try:
+            last_event_id = int(header_id)
+        except ValueError:
+            pass
+    db_path = _cache_db_path()
+
+    async def gen():
+        from transcription_cache import list_events_since
+        last = last_event_id
+        heartbeat_at = time.time()
+        try:
+            while True:
+                for ev in list_events_since(db_path, last):
+                    payload = {"audio_sha256": ev["audio_sha256"],
+                               "prompt_sha256": ev["prompt_sha256"],
+                               **ev["payload"]}
+                    yield (f"id: {ev['id']}\n"
+                           f"event: {ev['type']}\n"
+                           f"data: {json.dumps(payload)}\n\n")
+                    last = ev["id"]
+                if time.time() - heartbeat_at >= 15:
+                    yield ": ping\n\n"
+                    heartbeat_at = time.time()
+                await asyncio.sleep(1)
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache",
+                 "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
+
+
+def _find_job_audio(audio_sha256):
+    """Find a stored job audio file by its SHA256 (the job's
+    job.json carries the hash). Returns the path or None."""
+    if not os.path.isdir(JOBS_DIR):
+        return None
+    for job_id in os.listdir(JOBS_DIR):
+        try:
+            with open(os.path.join(JOBS_DIR, job_id, "job.json")) as f:
+                job = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if job.get("audio_sha256") != audio_sha256:
+            continue
+        path = os.path.join(JOBS_DIR, job_id, "input",
+                            job.get("audio_file", ""))
+        if os.path.exists(path):
+            return path
+    return None
+
+
+@app.get("/cache/audio/{audio_sha256}")
+def get_cache_audio(audio_sha256: str):
+    """The stored audio bytes for a SHA256 — what the VM align
+    step needs alongside the timings. Read-only."""
+    path = _find_job_audio(audio_sha256)
+    if path is None:
+        raise HTTPException(404, f"no audio for sha {audio_sha256}")
+    ext = os.path.splitext(path)[1].lower()
+    media = {".mp3": "audio/mpeg", ".wav": "audio/wav",
+             ".m4a": "audio/mp4", ".flac": "audio/flac",
+             ".ogg": "audio/ogg", ".aac": "audio/aac",
+             ".opus": "audio/opus"}.get(ext, "audio/mpeg")
+    return FileResponse(path, media_type=media,
+                        filename=f"{audio_sha256}{ext}")
+
+
+@app.get("/cache/timings/{audio_sha256}/{prompt_sha256}")
+def get_cache_timings(audio_sha256: str, prompt_sha256: str):
+    """The stored original transcription for a cache key,
+    verbatim. Read-only."""
+    from transcription_cache import lookup_raw
+    text, _ = lookup_raw(_cache_db_path(), audio_sha256, prompt_sha256)
+    if text is None:
+        raise HTTPException(
+            404, f"no transcription for {audio_sha256[:12]}...")
+    return json.loads(text)
+
+
+@app.get("/cache/aligned/{audio_sha256}/{prompt_sha256}")
+def get_cache_aligned(audio_sha256: str, prompt_sha256: str):
+    """Aligned timings + provenance for a key, or 404 when the key
+    has not been aligned yet. The subscriber checks this before
+    doing any work, so an aligned row is never re-aligned."""
+    from transcription_cache import lookup_aligned
+    text, prov = lookup_aligned(_cache_db_path(), audio_sha256,
+                                prompt_sha256)
+    if text is None:
+        raise HTTPException(
+            404, f"no aligned timings for {audio_sha256[:12]}...")
+    return {"aligned": True, "provenance": prov,
+            "timings": json.loads(text)}
+
+
+@app.get("/cache/unaligned")
+def get_cache_unaligned():
+    """Keys with a transcription but no aligned timings — the
+    subscriber's catch-up source on (re)connect, covering rows
+    that predate the event log (e.g. backfilled rows) and events
+    missed while it was down. Read-only."""
+    from transcription_cache import list_unaligned
+    return {"unaligned": list_unaligned(_cache_db_path())}
+
+
+class AlignedBody(BaseModel):
+    aligned: dict
+    aligned_from: Optional[str] = None
+    align_model: Optional[str] = None
+    align_runtime_s: Optional[float] = None
+
+
+@app.post("/cache/aligned/{audio_sha256}/{prompt_sha256}")
+def post_cache_aligned(audio_sha256: str, prompt_sha256: str,
+                       body: AlignedBody):
+    """Receive finished aligned timings from the VM. The guard,
+    the merge, and the storage all happen HERE, server-side — the
+    VM returns raw aligned timings and owns nothing else. A word
+    count/text mismatch rejects the whole submission (400); the
+    original row is untouched either way. This endpoint is
+    unauthenticated, like POST /jobs — the service has no auth in
+    this slice, and the same trust model applies."""
+    from transcription_cache import store_aligned
+    ok, info = store_aligned(
+        _cache_db_path(), audio_sha256, prompt_sha256, body.aligned,
+        aligned_from=body.aligned_from or "whisperx-align-only",
+        align_model=body.align_model or "",
+        align_runtime_s=body.align_runtime_s)
+    if not ok:
+        raise HTTPException(400, detail=info)
+    return {"ok": True, "aligned": True,
+            "guarded_words": info["guarded_words"],
+            "guarded_details": info["guarded_details"]}
 
 
 @app.get("/", response_class=HTMLResponse)

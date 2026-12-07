@@ -1,0 +1,17 @@
+[Unit]
+Description=kinesys align subscriber — WhisperX align-only over SSE
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/hatch/workspace/kinesys-service
+Environment=KINESYS_BASE=https://api.casuconsulto.click:8001
+Environment=KINESYS_ALIGN_STATE=/home/hatch/workspace/kinesys-service/data/align-subscriber-state.json
+ExecStart=/usr/bin/python3 /home/hatch/workspace/kinesys-service/pipeline/align_subscriber.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

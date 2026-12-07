@@ -62,6 +62,56 @@ CREATE TABLE IF NOT EXISTS transcriptions (
 );
 """
 
+# Event log for the pubsub stream (Dec 7, 2026): one row per
+# transcription landing in the cache. The SSE endpoint replays
+# from this table, so a subscriber that reconnects with a
+# Last-Event-ID never misses an event — and a service restart does
+# not lose the log. One row per transcription (a few per day at
+# most), so no pruning. The worker emits the event after storing a
+# fresh transcription; cache hits emit nothing (no new row).
+EVENTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  audio_sha256 TEXT NOT NULL,
+  prompt_sha256 TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+"""
+
+# Aligned timings, stored ALONGSIDE the original (Dec 7, 2026):
+# the original transcription is never overwritten. The worker
+# prefers the aligned blob for later jobs when present; the
+# original stays the fallback. Provenance lives here (and in the
+# stored blob's "aligned" block), never inside the original.
+# The >2s sanity guard is applied server-side on receipt (see
+# apply_guard): the VM returns finished aligned timings, the box
+# owns the guard, the merge, and the storage.
+ALIGNED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS aligned_timings (
+  audio_sha256 TEXT NOT NULL,
+  prompt_sha256 TEXT NOT NULL,
+  aligned_json TEXT NOT NULL,
+  aligned_from TEXT,
+  align_model TEXT,
+  align_runtime_s REAL,
+  guarded_words INTEGER,
+  guarded_details TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (audio_sha256, prompt_sha256)
+);
+"""
+
+# The WhisperX failure the guard exists for (Dec 7, 2026): the
+# align-only run misplaced the dj-guest outro "home." by ~9s
+# (254.89 vs the true ~263.82) because the tail segment's text
+# didn't match what was sung and the forced aligner placed the
+# words on an earlier vowel rather than admitting the mismatch.
+# Any word whose aligned span disagrees with the original by more
+# than this keeps its ORIGINAL timing.
+GUARD_THRESHOLD_S = 2.0
+
 
 def default_db_path():
     """<DATA_DIR>/transcriptions.db, mirroring worker.py's DATA_DIR."""
@@ -93,6 +143,8 @@ def _connect(db_path):
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=30)
     conn.execute(SCHEMA)
+    conn.execute(EVENTS_SCHEMA)
+    conn.execute(ALIGNED_SCHEMA)
     conn.commit()
     return conn
 
@@ -173,3 +225,277 @@ def count(db_path):
             conn.close()
     except sqlite3.Error:
         return 0
+
+
+# ---- WhisperX alignment: guard, store, lookup (Dec 7, 2026) ----
+#
+# The split, per oz: the VM runs ONLY the WhisperX model and returns
+# finished aligned word timings; the server does the rest. The
+# alignment computation rides with the model run (one library call
+# in WhisperX, same torch stack) — the seam is after the finished
+# timings, not between the model and the math. So the guard, the
+# merge, and the storage all live here, server-side, on receipt.
+
+def apply_guard(original, aligned, threshold=GUARD_THRESHOLD_S):
+    """Apply the >2s sanity guard to finished aligned timings.
+
+    `original` and `aligned` are words.json dicts with the same
+    word list (same count, same text in order — the align step
+    re-times segments, it never re-transcribes). Returns
+    (guarded_dict, guarded_details): a new dict whose words keep
+    the aligned timings EXCEPT any word whose aligned span
+    disagrees with the original by more than `threshold` on either
+    boundary — those keep their ORIGINAL timing, and are listed in
+    guarded_details with both spans. Segment bounds are recomputed
+    from the guarded words so the blob stays self-consistent.
+
+    Raises ValueError when the word lists do not match (different
+    count or different text in sequence) — the aligned timings are
+    then unusable as a whole, not patchable word by word.
+    """
+    orig_words = original.get("words")
+    al_words = aligned.get("words")
+    if not isinstance(orig_words, list) or not isinstance(al_words, list):
+        raise ValueError("original/aligned timings have no words list")
+    if len(orig_words) != len(al_words):
+        raise ValueError(
+            f"word count mismatch: original {len(orig_words)}, "
+            f"aligned {len(al_words)}")
+    guarded_details = []
+    guarded_words = []
+    for i, (o, a) in enumerate(zip(orig_words, al_words)):
+        if str(o.get("word", "")).strip() != str(a.get("word", "")).strip():
+            raise ValueError(
+                f"word {i} text mismatch: original "
+                f"{o.get('word')!r} vs aligned {a.get('word')!r}")
+        try:
+            o_start, o_end = float(o["start"]), float(o["end"])
+            a_start, a_end = float(a["start"]), float(a["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"word {i} missing start/end")
+        if (abs(a_start - o_start) > threshold
+                or abs(a_end - o_end) > threshold):
+            guarded_words.append({
+                "word": o.get("word"), "start": o_start, "end": o_end,
+                "prob": o.get("prob")})
+            guarded_details.append({
+                "index": i, "word": o.get("word"),
+                "original_start": o_start, "original_end": o_end,
+                "aligned_start": a_start, "aligned_end": a_end})
+        else:
+            guarded_words.append({
+                "word": a.get("word"), "start": a_start, "end": a_end,
+                "prob": a.get("prob")})
+    # Recompute segment bounds from the guarded words. Partition
+    # the word list by the ORIGINAL segment spans: words are
+    # ordered and each word belongs to the segment whose end it
+    # does not pass (a word may start a hair before its segment's
+    # start — faster-whisper does that — so only the upper bound
+    # is checked). Each aligned segment then spans its words'
+    # guarded times. If the partition fails, keep the aligned
+    # segments as-is rather than inventing bounds.
+    guarded_segments = []
+    orig_segments = original.get("segments") or []
+    al_segments = aligned.get("segments") or []
+    try:
+        idx = 0
+        ok = True
+        for j, seg in enumerate(orig_segments):
+            s_end = float(seg["end"])
+            seg_words = []
+            while (idx < len(orig_words)
+                   and float(orig_words[idx]["start"]) <= s_end + 0.01):
+                seg_words.append(guarded_words[idx])
+                idx += 1
+            if not seg_words:
+                ok = False
+                break
+            # Segment text stays the ORIGINAL's: the partition is
+            # the original's segmentation, re-bounded from the
+            # guarded words. (WhisperX re-splits sentences, so the
+            # aligned segment texts describe a different split.)
+            text = seg.get("text", "")
+            guarded_segments.append({
+                "start": min(w["start"] for w in seg_words),
+                "end": max(w["end"] for w in seg_words),
+                "text": text})
+        if idx < len(orig_words):
+            # Leftover words (after the last segment's end) join
+            # the final segment.
+            if not guarded_segments:
+                ok = False
+            else:
+                tail = guarded_words[idx:]
+                guarded_segments[-1]["end"] = max(
+                    guarded_segments[-1]["end"],
+                    max(w["end"] for w in tail))
+                idx = len(orig_words)
+        if not ok or idx != len(orig_words):
+            raise ValueError("segment partition failed")
+    except (ValueError, KeyError, TypeError, IndexError):
+        guarded_segments = al_segments
+    out = dict(aligned)
+    out["words"] = guarded_words
+    out["segments"] = guarded_segments
+    out["duration"] = original.get("duration", aligned.get("duration"))
+    out["language"] = original.get("language", aligned.get("language"))
+    return out, guarded_details
+
+
+def store_aligned(db_path, audio_sha256, prompt_sha256, aligned, *,
+                  aligned_from, align_model, align_runtime_s):
+    """Validate, guard, and store aligned timings alongside the
+    original. `aligned` is the finished aligned words.json dict
+    from the VM. Returns (True, info) on success where info has
+    guarded_words (count) and guarded_details, or (False, error
+    string) — the original row is untouched either way, and a
+    failure here never fails a job. The stored blob keeps the
+    original's transcription metadata (model, compute_type) with
+    an "aligned" provenance block added, so it is a drop-in
+    replacement for the original words.json."""
+    try:
+        orig_text, _ = lookup_raw(db_path, audio_sha256, prompt_sha256)
+        if orig_text is None:
+            return False, "no original transcription for this key"
+        original = json.loads(orig_text)
+        guarded, details = apply_guard(original, aligned)
+    except ValueError as exc:
+        return False, str(exc)
+    except (json.JSONDecodeError, TypeError) as exc:
+        return False, f"unusable timings: {exc}"
+    guarded["model"] = original.get("model")
+    guarded["compute_type"] = original.get("compute_type")
+    guarded["has_lyrics"] = original.get("has_lyrics", True)
+    guarded["initial_prompt_chars"] = original.get(
+        "initial_prompt_chars")
+    guarded["transcribe_runtime_s"] = original.get(
+        "transcribe_runtime_s")
+    guarded["aligned"] = {
+        "from": aligned_from,
+        "align_model": align_model,
+        "align_runtime_s": align_runtime_s,
+        "guarded_words": len(details),
+        "guarded_details": details,
+    }
+    raw = json.dumps(guarded, indent=1)
+    try:
+        conn = _connect(db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO aligned_timings "
+                "(audio_sha256, prompt_sha256, aligned_json, "
+                "aligned_from, align_model, align_runtime_s, "
+                "guarded_words, guarded_details, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (audio_sha256, prompt_sha256, raw, aligned_from,
+                 align_model, align_runtime_s, len(details),
+                 json.dumps(details),
+                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return False, f"db error: {exc}"
+    return True, {"guarded_words": len(details),
+                  "guarded_details": details}
+
+
+def lookup_aligned(db_path, audio_sha256, prompt_sha256):
+    """Return (aligned words.json text, provenance dict) or
+    (None, None) when no aligned timings exist for the key. Any DB
+    error is a miss — the caller falls back to the original."""
+    try:
+        conn = _connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT aligned_json, aligned_from, align_model, "
+                "align_runtime_s, guarded_words, created_at FROM "
+                "aligned_timings WHERE audio_sha256 = ? AND "
+                "prompt_sha256 = ?",
+                (audio_sha256, prompt_sha256)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None, None
+    if row is None:
+        return None, None
+    return row[0], {"aligned_from": row[1], "align_model": row[2],
+                    "align_runtime_s": row[3],
+                    "guarded_words": row[4], "created_at": row[5]}
+
+
+def list_unaligned(db_path):
+    """Keys with a transcription but no aligned timings — the
+    subscriber's catch-up source on (re)connect. Returns a list
+    of {audio_sha256, prompt_sha256, duration, model,
+    source_job_id}. Any DB error returns []."""
+    try:
+        conn = _connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT t.audio_sha256, t.prompt_sha256, t.duration, "
+                "t.model, t.source_job_id FROM transcriptions t "
+                "WHERE NOT EXISTS (SELECT 1 FROM aligned_timings a "
+                "WHERE a.audio_sha256 = t.audio_sha256 AND "
+                "a.prompt_sha256 = t.prompt_sha256) "
+                "ORDER BY t.created_at").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [{"audio_sha256": r[0], "prompt_sha256": r[1],
+             "duration": r[2], "model": r[3],
+             "source_job_id": r[4]} for r in rows]
+
+
+# ---- Event log (pubsub) ----
+
+def emit_event(db_path, event_type, audio_sha256, prompt_sha256,
+               payload):
+    """Append one event to the durable log and return its id, or
+    None on any DB error. Events must never fail a job, so this
+    never raises."""
+    try:
+        conn = _connect(db_path)
+        try:
+            cur = conn.execute(
+                "INSERT INTO events (type, audio_sha256, "
+                "prompt_sha256, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (event_type, audio_sha256, prompt_sha256,
+                 json.dumps(payload),
+                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def list_events_since(db_path, last_id, limit=100):
+    """Events with id > last_id, in order. Returns a list of
+    {id, type, audio_sha256, prompt_sha256, payload, created_at}.
+    Any DB error returns []."""
+    try:
+        conn = _connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT id, type, audio_sha256, prompt_sha256, "
+                "payload, created_at FROM events WHERE id > ? "
+                "ORDER BY id LIMIT ?",
+                (last_id, limit)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    out = []
+    for r in rows:
+        try:
+            payload = json.loads(r[4])
+        except ValueError:
+            payload = {}
+        out.append({"id": r[0], "type": r[1], "audio_sha256": r[2],
+                    "prompt_sha256": r[3], "payload": payload,
+                    "created_at": r[5]})
+    return out

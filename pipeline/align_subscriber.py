@@ -1,0 +1,282 @@
+"""WhisperX align subscriber for the kinesys service (Dec 7, 2026).
+
+The VM runs ONLY the WhisperX model and returns finished aligned
+word timings; the server does the rest (guard, merge, storage).
+This subscriber is the VM side of that split: it opens a
+persistent connection OUT to the box (SSE — the box cannot reach
+the VM, the VM can reach the box), and on every
+transcription-cached event it pulls the audio + original timings,
+runs the align-only model, and POSTs the finished aligned
+timings back. The box guards and stores them.
+
+Flow per event, in order:
+  1. GET /cache/aligned/{sha}/{prompt} — skip if already aligned
+     (a replayed event after a crash must not re-align).
+  2. GET /cache/timings/{sha}/{prompt} + GET /cache/audio/{sha}.
+  3. Run pipeline/align_whisperx.py in the whisperx venv
+     (subprocess, so a torch crash cannot take this process down).
+  4. POST /cache/aligned/{sha}/{prompt} with the finished
+     aligned timings. The box applies the >2s guard and stores.
+  5. Advance last_event_id in the state file (atomic write).
+
+Catch-up: on start and on every reconnect, GET /cache/unaligned
+first and process each key — that covers rows that predate the
+event log (backfilled rows) and events missed while down. Then
+connect SSE with the saved last_event_id and replay from there.
+
+A failed key is logged and its event id still advances: the row
+stays unaligned, so the next catch-up retries it. Alignment never
+blocks a job — the worker renders from the original timings
+until an aligned row exists.
+
+Runs as a systemd service (kinesys-align-subscriber.service) with
+Restart=always. Stdlib only; no third-party imports. Logs to
+stdout with timestamps (journald).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+
+BASE = os.environ.get("KINESYS_BASE",
+                      "https://api.casuconsulto.click:8001")
+STATE_PATH = os.environ.get(
+    "KINESYS_ALIGN_STATE",
+    os.path.join(REPO, "data", "align-subscriber-state.json"))
+WHISPERX_PY = os.environ.get(
+    "WHISPERX_PY", "/home/hatch/workspace/venvs/whisperx/bin/python")
+ALIGN_SCRIPT = os.environ.get(
+    "ALIGN_SCRIPT", os.path.join(HERE, "align_whisperx.py"))
+HTTP_TIMEOUT = 60
+ALIGN_TIMEOUT = 1800  # 30 min; longest tracks align in ~3 min
+
+
+def log(msg):
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+          f"{msg}", flush=True)
+
+
+def _http(method, path, body=None, timeout=HTTP_TIMEOUT):
+    """One API call. Returns (status, parsed_json_or_bytes)."""
+    url = BASE.rstrip("/") + path
+    data = None
+    headers = {"User-Agent": "kinesys-align-subscriber/0.6.0"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if "application/json" in ctype:
+                return resp.status, json.loads(raw)
+            return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise ConnectionError(f"{method} {path}: {exc}")
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as f:
+            st = json.load(f)
+        return int(st.get("last_event_id", 0))
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def save_state(last_event_id):
+    os.makedirs(os.path.dirname(os.path.abspath(STATE_PATH)),
+                exist_ok=True)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"last_event_id": last_event_id}, f)
+    os.replace(tmp, STATE_PATH)
+
+
+def process_key(audio_sha, prompt_sha):
+    """Align one cache key. Returns a short outcome string."""
+    try:
+        status, _ = _http(
+            "GET", f"/cache/aligned/{audio_sha}/{prompt_sha}")
+    except ConnectionError as exc:
+        return f"aligned-check failed: {exc}"
+    if status == 200:
+        return "already aligned, skipped"
+    if status != 404:
+        return f"aligned-check HTTP {status}"
+    try:
+        status, original = _http(
+            "GET", f"/cache/timings/{audio_sha}/{prompt_sha}")
+        if status != 200:
+            return f"timings fetch HTTP {status}"
+        status, audio = _http("GET", f"/cache/audio/{audio_sha}")
+        if status != 200:
+            return f"audio fetch HTTP {status}"
+    except ConnectionError as exc:
+        return f"fetch failed: {exc}"
+    tmp = tempfile.mkdtemp(prefix="kinesys-align-sub-")
+    try:
+        audio_path = os.path.join(tmp, "audio")
+        with open(audio_path, "wb") as f:
+            f.write(audio)
+        words_path = os.path.join(tmp, "words.json")
+        with open(words_path, "w") as f:
+            json.dump(original, f)
+        out_path = os.path.join(tmp, "aligned.json")
+        t0 = time.time()
+        r = subprocess.run(
+            [WHISPERX_PY, ALIGN_SCRIPT, "--audio", audio_path,
+             "--words", words_path, "--out", out_path],
+            capture_output=True, text=True, timeout=ALIGN_TIMEOUT)
+        if r.returncode != 0:
+            tail = (r.stderr or r.stdout or "")[-500:]
+            return f"align failed (exit {r.returncode}): {tail}"
+        with open(out_path, encoding="utf-8") as f:
+            aligned = json.load(f)
+        log(f"align done {audio_sha[:12]}... "
+            f"{len(aligned.get('words', []))} words in "
+            f"{time.time() - t0:.1f}s")
+    except subprocess.TimeoutExpired:
+        return "align timed out"
+    except (OSError, ValueError) as exc:
+        return f"align step failed: {exc}"
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        status, resp = _http(
+            "POST", f"/cache/aligned/{audio_sha}/{prompt_sha}", {
+                "aligned": aligned,
+                "aligned_from": "whisperx-align-only",
+                "align_model": aligned.get("align_model", ""),
+                "align_runtime_s": aligned.get("align_runtime_s")},
+            timeout=HTTP_TIMEOUT)
+    except ConnectionError as exc:
+        return f"aligned POST failed: {exc}"
+    if status != 200:
+        detail = resp if isinstance(resp, (str, bytes)) else resp
+        return f"aligned POST HTTP {status}: {str(detail)[:300]}"
+    return (f"aligned stored, guarded_words="
+            f"{resp.get('guarded_words')}")
+
+
+def catch_up():
+    """Process every unaligned key. Returns how many were
+    attempted."""
+    try:
+        status, body = _http("GET", "/cache/unaligned")
+    except ConnectionError as exc:
+        log(f"catch-up failed: {exc}")
+        return 0
+    if status != 200:
+        log(f"catch-up HTTP {status}")
+        return 0
+    n = 0
+    for key in body.get("unaligned", []):
+        n += 1
+        log(f"catch-up {key['audio_sha256'][:12]}... "
+            f"({key.get('duration')}s)")
+        out = process_key(key["audio_sha256"], key["prompt_sha256"])
+        log(f"  -> {out}")
+    return n
+
+
+def stream_events(last_event_id):
+    """Connect to /events and yield (event_id, type, payload)
+    dicts until the stream ends or errors. Raises
+    ConnectionError on transport failure."""
+    url = (f"{BASE.rstrip('/')}/events"
+           f"?last_event_id={last_event_id}")
+    req = urllib.request.Request(
+        url, headers={"Accept": "text/event-stream",
+                      "User-Agent": "kinesys-align-subscriber/0.6.0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise ConnectionError(f"events connect: {exc}")
+    event_id = None
+    event_type = None
+    data_lines = []
+    try:
+        while True:
+            try:
+                line = resp.readline()
+            except (TimeoutError, ConnectionError) as exc:
+                raise ConnectionError(f"events read: {exc}")
+            if not line:
+                break  # stream ended
+            text = line.decode("utf-8", "replace").rstrip("\n")
+            if not text:
+                if data_lines:
+                    try:
+                        payload = json.loads("\n".join(data_lines))
+                    except ValueError:
+                        payload = {}
+                    yield (event_id, event_type, payload)
+                    event_id = None
+                    event_type = None
+                    data_lines = []
+                continue
+            if text.startswith(":"):
+                continue  # heartbeat comment
+            if text.startswith("id:"):
+                try:
+                    event_id = int(text[3:].strip())
+                except ValueError:
+                    pass
+            elif text.startswith("event:"):
+                event_type = text[6:].strip()
+            elif text.startswith("data:"):
+                data_lines.append(text[5:].lstrip())
+    finally:
+        resp.close()
+
+
+def main():
+    log(f"align subscriber starting, base={BASE}")
+    last_event_id = load_state()
+    log(f"state: last_event_id={last_event_id}")
+    backoff = 1
+    while True:
+        try:
+            catch_up()
+            log(f"connecting to SSE (last_event_id={last_event_id})")
+            for event_id, event_type, payload in stream_events(
+                    last_event_id):
+                if event_type != "transcription-cached":
+                    continue
+                audio_sha = payload.get("audio_sha256")
+                prompt_sha = payload.get("prompt_sha256")
+                if not audio_sha or not prompt_sha:
+                    continue
+                log(f"event {event_id} transcription-cached "
+                    f"{audio_sha[:12]}... "
+                    f"({payload.get('words')} words, "
+                    f"{payload.get('source')})")
+                out = process_key(audio_sha, prompt_sha)
+                log(f"  -> {out}")
+                if event_id is not None:
+                    last_event_id = event_id
+                    save_state(last_event_id)
+            log("SSE stream ended, reconnecting")
+        except ConnectionError as exc:
+            log(f"stream error: {exc}")
+        except Exception as exc:  # noqa: BLE001 — never die silently
+            log(f"unexpected error: {exc!r}")
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 30)
+
+
+if __name__ == "__main__":
+    main()

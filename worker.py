@@ -263,19 +263,39 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
         cached_text, cached_from, prompt_sha = None, None, None
         lyrics_text = None
     if cached_text is not None:
+        # Aligned timings, when present, are what later jobs use
+        # (Dec 7, 2026): the WhisperX align step refines the cached
+        # timings once per key and the result lives alongside the
+        # original, which stays the fallback. The stage records
+        # which one the job actually rendered from.
+        aligned_text, aligned_prov = (None, None)
+        try:
+            from transcription_cache import lookup_aligned
+            aligned_text, aligned_prov = lookup_aligned(
+                db_path, audio_sha, prompt_sha)
+        except Exception as exc:  # noqa: BLE001 — fall back to original
+            _log(job_id, f"--- aligned lookup failed ({exc}); "
+                         "using original timings ---\n")
+        use_aligned = aligned_text is not None
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         status["stage"] = "transcribing"
         status["status"] = "transcribing"
         status.setdefault("stages", {})["transcribing"] = {
             "started": now, "finished": now, "seconds": 0,
             "cached": True, "source": "cache", "sha256": audio_sha,
-            "cached_from_job": cached_from}
+            "cached_from_job": cached_from,
+            "aligned": use_aligned}
+        if use_aligned:
+            status["stages"]["transcribing"]["aligned_from"] = (
+                aligned_prov or {}).get("aligned_from")
         _write_status(job_id, status)
         with open(words, "w") as f:
-            f.write(cached_text)
+            f.write(aligned_text if use_aligned else cached_text)
         _log(job_id, "--- transcribing: cache hit sha256="
                      f"{audio_sha[:12]}... (from job {cached_from}); "
-                     "skipped, 0s ---\n")
+                     "skipped, 0s"
+                     + ("; using aligned timings"
+                        if use_aligned else "") + " ---\n")
         return
     if not _transcribe_via_groq(job_id, status, audio, words,
                                 lyrics_text, audio_sha):
@@ -298,6 +318,26 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
         else:
             _log(job_id, f"--- transcription cached: {ok} "
                          f"sha256={audio_sha[:12]}... ---\n")
+            if ok:
+                # Pubsub (Dec 7, 2026): a fresh transcription
+                # landing in the cache is the event the VM
+                # subscriber waits on. The event log is durable
+                # (sqlite), so a subscriber that missed it catches
+                # up on reconnect. Emitting must never fail a job.
+                try:
+                    from transcription_cache import emit_event
+                    wd = json.loads(raw)
+                    emit_event(db_path, "transcription-cached",
+                               audio_sha, prompt_sha, {
+                                   "source": status["stages"].get(
+                                       "transcribing", {}).get("source"),
+                                   "model": wd.get("model"),
+                                   "duration": wd.get("duration"),
+                                   "words": len(wd.get("words", [])),
+                                   "source_job_id": job_id})
+                except Exception as exc:  # noqa: BLE001
+                    _log(job_id, "--- event emit failed: "
+                                 f"{exc} ---\n")
 
 
 def run_job(job_id):
