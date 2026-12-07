@@ -36,6 +36,7 @@ Runs as a systemd service (kinesys-align-subscriber.service) with
 Restart=always. Stdlib only; no third-party imports. Logs to
 stdout with timestamps (journald).
 """
+import http.client
 import json
 import os
 import subprocess
@@ -66,8 +67,13 @@ def log(msg):
           f"{msg}", flush=True)
 
 
-def _http(method, path, body=None, timeout=HTTP_TIMEOUT):
-    """One API call. Returns (status, parsed_json_or_bytes)."""
+def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=3):
+    """One API call. Returns (status, parsed_json_or_bytes).
+    Retries transient transport failures (the VM egress drops
+    connections mid-response: IncompleteRead, RemoteDisconnected)
+    up to `tries` times — a truncated 6MB audio download should
+    not abort the whole catch-up queue. HTTP statuses are
+    returned, never retried."""
     url = BASE.rstrip("/") + path
     data = None
     headers = {"User-Agent": "kinesys-align-subscriber/0.6.0"}
@@ -76,17 +82,23 @@ def _http(method, path, body=None, timeout=HTTP_TIMEOUT):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method,
                                  headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            ctype = resp.headers.get("Content-Type", "")
-            if "application/json" in ctype:
-                return resp.status, json.loads(raw)
-            return resp.status, raw
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise ConnectionError(f"{method} {path}: {exc}")
+    last_exc = None
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                if "application/json" in ctype:
+                    return resp.status, json.loads(raw)
+                return resp.status, raw
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+        except (urllib.error.URLError, TimeoutError,
+                http.client.HTTPException) as exc:
+            last_exc = exc
+            if attempt + 1 < tries:
+                time.sleep(2)
+    raise ConnectionError(f"{method} {path}: {last_exc}")
 
 
 def load_state():
@@ -190,7 +202,11 @@ def catch_up():
         n += 1
         log(f"catch-up {key['audio_sha256'][:12]}... "
             f"({key.get('duration')}s)")
-        out = process_key(key["audio_sha256"], key["prompt_sha256"])
+        try:
+            out = process_key(key["audio_sha256"],
+                              key["prompt_sha256"])
+        except Exception as exc:  # one bad key must not stall the queue
+            out = f"key failed: {exc!r}"
         log(f"  -> {out}")
     return n
 
@@ -222,7 +238,8 @@ def stream_events(last_event_id, deadline=None):
                     "stream deadline reached, reconnecting")
             try:
                 line = resp.readline()
-            except (TimeoutError, ConnectionError) as exc:
+            except (TimeoutError, ConnectionError,
+                    http.client.HTTPException) as exc:
                 raise ConnectionError(f"events read: {exc}")
             if not line:
                 break  # stream ended
