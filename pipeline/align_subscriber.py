@@ -43,8 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -67,6 +66,31 @@ def log(msg):
           f"{msg}", flush=True)
 
 
+def _connection(timeout):
+    """One HTTP(S) connection to the box, via http.client.
+
+    NOT urllib: urllib.request unconditionally overwrites the
+    Connection header with "close" (urllib/request.py, do_open:
+    headers["Connection"] = "close"), and the VM egress path
+    truncates close-marked responses at ~1MB (measured Dec 7,
+    2026: urllib failed 3/3 on a 6.4MB audio fetch, truncating
+    at ~1MB; plain http.client with keep-alive got it whole;
+    adding Connection: close to http.client reproduced the
+    truncation). http.client sends no Connection header, so
+    the connection stays keep-alive and large downloads
+    complete."""
+    scheme, host, port = _split_base()
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _split_base():
+    u = urllib.parse.urlsplit(BASE)
+    return (u.scheme, u.hostname,
+            u.port or (443 if u.scheme == "https" else 80))
+
+
 def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=4):
     """One API call. Returns (status, parsed_json_or_bytes).
     Retries transient transport failures (the VM egress drops
@@ -74,46 +98,36 @@ def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=4):
     up to `tries` times. The retry sleeps spread over ~45s
     because the egress fails in bursts of tens of seconds — a
     2s retry spacing burns all attempts inside one bad window.
-    HTTP statuses are returned, never retried."""
-    url = BASE.rstrip("/") + path
+    502/503/504 from a loaded box are retried; other statuses
+    are returned."""
     data = None
     headers = {"User-Agent": "kinesys-align-subscriber/0.6.0"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers=headers)
     last_exc = None
     for attempt in range(tries):
+        conn = _connection(timeout)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                ctype = resp.headers.get("Content-Type", "")
-                if "application/json" in ctype:
-                    return resp.status, json.loads(raw)
-                return resp.status, raw
-        except urllib.error.HTTPError as exc:
-            # The error body itself can be truncated mid-read
-            # (IncompleteRead from exc.read() escapes the retry
-            # loop — it runs in the handler, not the try). Read it
-            # defensively; a 502/503/504 from a loaded box is
-            # transient and gets retried like a dropped
-            # connection, other statuses are returned.
-            try:
-                body = exc.read()
-            except Exception:
-                body = b""
-            if exc.code in (502, 503, 504) and attempt + 1 < tries:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status in (502, 503, 504) and attempt + 1 < tries:
                 last_exc = ConnectionError(
-                    f"{method} {path}: HTTP {exc.code}")
+                    f"{method} {path}: HTTP {resp.status}")
                 time.sleep((3, 10, 30)[attempt])
                 continue
-            return exc.code, body
-        except (urllib.error.URLError, TimeoutError,
-                http.client.HTTPException) as exc:
+            ctype = resp.getheader("Content-Type", "")
+            if "application/json" in ctype:
+                return resp.status, json.loads(raw)
+            return resp.status, raw
+        except (OSError, http.client.HTTPException,
+                TimeoutError) as exc:
             last_exc = exc
             if attempt + 1 < tries:
                 time.sleep((3, 10, 30)[attempt])
+        finally:
+            conn.close()
     raise ConnectionError(f"{method} {path}: {last_exc}")
 
 
@@ -235,15 +249,24 @@ def stream_events(last_event_id, deadline=None):
     (e.g. a flaky egress) cannot leave rows unaligned forever
     behind a stream that never drops. Raises ConnectionError on
     transport failure or deadline."""
-    url = (f"{BASE.rstrip('/')}/events"
-           f"?last_event_id={last_event_id}")
-    req = urllib.request.Request(
-        url, headers={"Accept": "text/event-stream",
-                      "User-Agent": "kinesys-align-subscriber/0.6.0"})
+    path = f"/events?last_event_id={last_event_id}"
+    conn = _connection(HTTP_TIMEOUT)
     try:
-        resp = urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
-    except (urllib.error.URLError, TimeoutError) as exc:
+        conn.request("GET", path, headers={
+            "Accept": "text/event-stream",
+            "User-Agent": "kinesys-align-subscriber/0.6.0"})
+        resp = conn.getresponse()
+    except (OSError, http.client.HTTPException,
+            TimeoutError) as exc:
+        conn.close()
         raise ConnectionError(f"events connect: {exc}")
+    if resp.status != 200:
+        try:
+            resp.read()
+        except Exception:
+            pass
+        conn.close()
+        raise ConnectionError(f"events HTTP {resp.status}")
     event_id = None
     event_type = None
     data_lines = []
@@ -283,7 +306,11 @@ def stream_events(last_event_id, deadline=None):
             elif text.startswith("data:"):
                 data_lines.append(text[5:].lstrip())
     finally:
-        resp.close()
+        try:
+            resp.close()
+        except Exception:
+            pass
+        conn.close()
 
 
 def main():
