@@ -6,5 +6,7 @@ strategy "flicker" version 1 {
   target: word
 
   opacity: 1 -> 0.2, 0.05s fixed
+  opacity: 0.2 -> 1, 0.05s fixed
   color: white -> #ffd166, 0.05s fixed
+  color: #ffd166 -> white, 0.05s fixed
 }
