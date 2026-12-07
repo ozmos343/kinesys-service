@@ -1,4 +1,4 @@
-"""AST nodes for the kinetic typography DSL (v0.1).
+"""AST nodes for the kinetic typography DSL (v0.2).
 
 The parser builds these; the compiler walks them into staging-plan JSON.
 Targets are plain data: ``kind`` plus whichever of index / line / of /
@@ -51,6 +51,7 @@ class Prim:
     hold: float = 0.0             # seconds
     stagger: float | None = None  # fraction of the window, 0..1
     offset: dict | None = None    # {"x": NumVal, "y": NumVal}
+    name: str | None = None       # v0.2: a named prim, for links to refer to
     line: int = 0
 
 
@@ -70,10 +71,29 @@ class Create:
 
 
 @dataclass
+class Build:
+    # v0.2: a build directive -- a group of units built into a geometric
+    # structure. target is a lyric-range dict or a Target (group, ...).
+    target: object
+    shape: str = "square"         # square | grid | arc | row | column
+    persist: str = "section"      # section | song | phrase
+    moves: list = field(default_factory=list)   # prims on each brick as it lands
+    line: int = 0
+
+
+@dataclass
 class Link:
-    trigger_target: Target
-    event: str                    # lands | starts | ends
-    action: object                # Prim | Create
+    # v0.2: a link's trigger is either an event on a target, a condition
+    # on a unit's property, or the same two aimed at a named prim /
+    # named strategy invocation (trigger_name). exactly one of
+    # trigger_target / trigger_name is set; exactly one of event /
+    # condition is set.
+    trigger_target: Target | None = None
+    trigger_name: str | None = None
+    event: str | None = None              # lands | starts | ends
+    condition: dict | None = None         # {"attribute", "operator", "value", ...}
+                                          # or {"state": "visible" | "hidden"}
+    action: object = None                 # Prim | Create
     line: int = 0
 
 
@@ -82,6 +102,10 @@ class Use:
     strategy: str
     version: int | None = None    # None = float to latest
     target: Target | None = None
+    namespace: str | None = None  # v0.2: None = unqualified (workspace-first);
+                                  # "system" | "<handle>" when qualified
+    as_name: str | None = None    # v0.2: name for this invocation, for links
+    line: int = 0
 
 
 @dataclass
@@ -93,7 +117,7 @@ class GroupDecl:
 @dataclass
 class Body:
     moves: list = field(default_factory=list)        # Prim
-    directives: list = field(default_factory=list)   # Create
+    directives: list = field(default_factory=list)   # Create | Build
     links: list = field(default_factory=list)        # Link
     groups: list = field(default_factory=list)       # GroupDecl
     sections: list = field(default_factory=list)     # Section (playbook only)
@@ -106,11 +130,12 @@ class Body:
 @dataclass
 class Section:
     name: str
-    range: dict                      # {"lines": [a, b]} | {"line": n} | {"line": n, "words": [a, b]}
+    range: dict | None               # {"lines": [a, b]} | {"line": n} | ...;
+                                     # None for a time-only section (v0.2)
     time: tuple | None = None        # (start_s, end_s) or None (derived from timings)
     uses: list = field(default_factory=list)         # Use
     moves: list = field(default_factory=list)        # inline Prim
-    directives: list = field(default_factory=list)   # inline Create
+    directives: list = field(default_factory=list)   # inline Create | Build
     links: list = field(default_factory=list)        # Link
 
 
@@ -125,6 +150,8 @@ class Strategy:
     moves: list = field(default_factory=list)
     directives: list = field(default_factory=list)
     links: list = field(default_factory=list)
+    uses: list = field(default_factory=list)   # v0.2: system/other strategies
+                                               # this one layers on
 
 
 @dataclass
@@ -134,3 +161,6 @@ class Playbook:
     groups: list = field(default_factory=list)
     sections: list = field(default_factory=list)     # Section
     uses: list = field(default_factory=list)         # song-wide Use
+    moves: list = field(default_factory=list)        # v0.2: song-wide Prim
+    directives: list = field(default_factory=list)   # v0.2: song-wide Create | Build
+    links: list = field(default_factory=list)        # v0.2: song-wide Link

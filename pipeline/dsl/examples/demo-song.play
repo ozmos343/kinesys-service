@@ -1,0 +1,22 @@
+# demo_song -- a playbook: three sections, strategies by name, one
+# inline prim, one linked create. sections are lyric ranges; times
+# are derived from the word timings, not written here.
+playbook "demo_song" for song demo_song {
+  group hook = lines 23..30
+  group response = lines 31..38
+
+  section intro, lines 1..4 {
+    use "line fade"
+  }
+
+  section verse-1, lines 5..22 {
+    use "tracking bloom" @ v2
+    use "the slam" on word[3] of line 9
+    skew chars of word[2] of line 14, -12deg -> 0deg, 0.3s fixed
+  }
+
+  section hook, lines 23..30 {
+    use "kitchen sink" on group[hook]
+    when word[1] of line 23 lands then create ring at word center, lifetime 0.8s
+  }
+}

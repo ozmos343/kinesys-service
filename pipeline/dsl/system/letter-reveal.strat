@@ -1,0 +1,8 @@
+# letter reveal -- letters appear one by one, each taking a slice
+# of the word's sung duration. system default.
+strategy "letter reveal" version 1 {
+  layout: line
+  target: chars
+
+  opacity: 0 -> 1, stretch, stagger 0.5
+}

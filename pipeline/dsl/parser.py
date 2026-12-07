@@ -1,9 +1,16 @@
-"""Recursive descent parser for the kinetic typography DSL (v0.1).
+"""Recursive descent parser for the kinetic typography DSL (v0.2).
 
 One grammar, two dialects: a file is either a ``strategy`` or a
 ``playbook``. The playbook dialect is the strategy dialect plus song
 orchestration (``playbook`` / ``section`` / ``use``); inside a section
 you can call a strategy by name or write prims and directives inline.
+
+v0.2 adds: named prims (``prim "drop" = ...``), namespaces
+(``@system/name``, ``@handle/name``, workspace-first unqualified),
+time-only sections, the ``build`` directive, condition links
+(``when word[3].opacity >= 0.5 then ...``), syntactic sugar for
+system treatments (a bare ``rgb-split`` line), and ``use`` inside
+strategies (a strategy can layer system/other strategies on).
 
 Statements are newline-terminated; blocks use ``{ ... }``.
 """
@@ -13,6 +20,7 @@ import re
 from . import ast_nodes as ast
 from .errors import DSLError
 from .lexer import tokenize
+from .system_library import system_names
 
 ATTRIBUTES = {
     "position", "scale", "rotation", "opacity", "color",
@@ -38,18 +46,39 @@ TARGET_STARTERS = {
     "group", "spawned", "phrase", "block", "element", "section",
 }
 UNIT_KINDS = {"text", "svg", "formula"}
+# wordy aliases for attribute names, so the spec's own examples
+# compile: `rotate: ...` means the rotation prim.
+ALIASES = {"rotate": "rotation"}
+BUILD_SHAPES = {"square", "grid", "arc", "row", "column"}
+BUILD_PERSISTS = {"section", "song", "phrase"}
+# units a condition on an attribute may be written in (None = bare number)
+_CONDITION_UNITS = {
+    "position": {"px"}, "scale": {None, "%"}, "rotation": {"deg"},
+    "opacity": {None, "%"}, "blur": {"px"}, "tracking": {"px"},
+    "kerning": {"px"}, "skew": {"deg"},
+}
 
 
-def parse_source(source, filename="<string>"):
-    """Parse DSL text into a Strategy or Playbook AST node."""
-    return Parser(tokenize(source, filename), filename).parse()
+def parse_source(source, filename="<string>", namespaces=None):
+    """Parse DSL text into a Strategy or Playbook AST node.
+
+    ``namespaces`` is an optional registry for @handle/ references:
+    {handle: {strategy, ...}}. When given, a @handle/name reference
+    is checked against it; when omitted, @handle/ references are
+    recorded as-is and resolved by the service layer.
+    """
+    return Parser(tokenize(source, filename), filename, namespaces).parse()
 
 
 class Parser:
-    def __init__(self, tokens, filename="<string>"):
+    def __init__(self, tokens, filename="<string>", namespaces=None):
         self.tokens = tokens
         self.pos = 0
         self.filename = filename
+        if namespaces is not None:
+            self.namespaces = {k: set(v) for k, v in namespaces.items()}
+        else:
+            self.namespaces = None
 
     # -- token stream -------------------------------------------------
 
@@ -166,13 +195,14 @@ class Parser:
             self.next()
             version = int(self._expect_number().value)
         self._expect("{")
-        body = self._parse_body(allow_section=False, allow_use=False)
+        body = self._parse_body(allow_section=False, allow_use=True)
         self._expect("}")
         return ast.Strategy(
             name=name, version=version,
             layout=body.layout, default_target=body.default_target,
             palette=body.palette, groups=body.groups,
             moves=body.moves, directives=body.directives, links=body.links,
+            uses=body.uses,
         )
 
     def _parse_playbook(self):
@@ -186,16 +216,21 @@ class Parser:
         else:
             self.error(f"expected a song name but found {song_tok.describe()}", song_tok)
         self._expect("{")
-        body = self._parse_body(allow_section=True, allow_use=True)
+        # v0.2: a playbook never sets layout/target/palette (those
+        # belong to strategies) -- allow_meta=False so a stray one
+        # errors instead of being silently dropped, as in v0.1.
+        body = self._parse_body(allow_section=True, allow_use=True, allow_meta=False)
         self._expect("}")
         return ast.Playbook(
             name=name, song=song, groups=body.groups,
             sections=body.sections, uses=body.uses,
+            moves=body.moves, directives=body.directives, links=body.links,
         )
 
     # -- bodies -------------------------------------------------------
 
-    def _parse_body(self, allow_section, allow_use, allow_meta=True):
+    def _parse_body(self, allow_section, allow_use, allow_meta=True,
+                    allow_group=True):
         body = ast.Body()
         while True:
             self._skip_newlines()
@@ -222,28 +257,56 @@ class Parser:
                     self.error("palette is already set", tok)
                 body.palette = self._parse_palette()
             elif word == "group":
+                if not allow_group:
+                    self.error(
+                        "groups are declared at the playbook or strategy "
+                        "level, not inside a section, a create, or a build",
+                        tok,
+                    )
                 body.groups.append(self._parse_group())
             elif word == "on":
-                self._parse_on_block(body)
+                self._parse_on_block(body, allow_group=allow_group)
             elif word == "when":
                 body.links.append(self._parse_link())
             elif word == "create":
                 body.directives.append(self._parse_create())
+            elif word == "build":
+                body.directives.append(self._parse_build())
+            elif word == "prim":
+                body.moves.append(self._parse_named_prim())
             elif word == "section" and allow_section:
                 body.sections.append(self._parse_section())
             elif word == "section":
                 self.error("sections belong in a playbook, not a strategy", tok)
-            elif word == "use" and allow_use:
-                body.uses.append(self._parse_use())
             elif word == "use":
-                self.error("'use' belongs in a playbook, not a strategy", tok)
-            elif word in ATTRIBUTES:
+                if allow_use:
+                    body.uses.append(self._parse_use())
+                else:
+                    self.error(
+                        "'use' can't appear here -- it belongs at the top "
+                        "of a strategy, a playbook, or a section",
+                        tok,
+                    )
+            elif (word in ATTRIBUTES or word in ALIASES):
                 body.moves.append(self._parse_prim())
+            elif word in system_names() or word.replace("-", " ") in system_names():
+                # v0.2 sugar: a bare system-treatment name applies it,
+                # e.g. `rgb-split` means `use "@system/rgb-split"`.
+                if not allow_use:
+                    self.error(
+                        "a system treatment can't appear here -- use it at "
+                        "the top of a strategy, a playbook, or a section, "
+                        "or as `rgb-split on word[3]`",
+                        tok,
+                    )
+                body.uses.append(self._parse_sugar())
             else:
                 self.error(
                     f"unexpected {tok.describe()} -- expected a prim "
-                    f"({', '.join(sorted(ATTRIBUTES))}), 'create', 'on', "
-                    f"'when', 'group', 'layout', 'target' or 'palette'",
+                    f"({', '.join(sorted(ATTRIBUTES))}), 'prim \"name\" = ...', "
+                    f"'create', 'build', 'on', 'when', 'group', 'layout', "
+                    f"'target' or 'palette' (or a system treatment: "
+                    f"{', '.join(sorted(system_names()))})",
                     tok,
                 )
             self._expect_stmt_end()
@@ -659,6 +722,7 @@ class Parser:
     def _parse_prim(self):
         start = self.peek()
         attr = self.next().value.lower()
+        attr = ALIASES.get(attr, attr)
         prim = ast.Prim(attribute=attr, line=start.line)
         # target-first form:  skew chars of word[2], -12deg -> 0deg, ...
         # colon form:          skew: -12deg -> 0deg, ... on chars of word[2]
@@ -761,11 +825,12 @@ class Parser:
 
     # -- on blocks, links, create, use, section, group ---------------
 
-    def _parse_on_block(self, body):
+    def _parse_on_block(self, body, allow_group=True):
         self._expect_kw("on")
         target = self.parse_target()
         self._expect("{")
-        inner = self._parse_body(allow_section=False, allow_use=False, allow_meta=False)
+        inner = self._parse_body(allow_section=False, allow_use=False,
+                                 allow_meta=False, allow_group=allow_group)
         self._expect("}")
         for prim in inner.moves:
             if prim.target is None:
@@ -775,22 +840,100 @@ class Parser:
         body.links.extend(inner.links)
         body.groups.extend(inner.groups)
 
+    def _parse_named_prim(self):
+        # v0.2: prim "drop" = rotation: pivot (50%, -120%), -38deg -> 0deg, ...
+        # the name is how links refer to this prim: when "drop" lands then ...
+        self._expect_kw("prim")
+        name = self._expect_string()
+        self._expect("=")
+        prim = self._parse_prim()
+        prim.name = name
+        return prim
+
     def _parse_link(self):
         start = self.peek()
         self._expect_kw("when")
-        target = self.parse_target()
-        event_tok = self.peek()
-        if not (event_tok.type == "IDENT" and event_tok.value.lower() in EVENTS):
+        trigger_name = None
+        trigger_target = None
+        if self.peek().type == "STRING":
+            # v0.2: a link can aim at a named prim or a named strategy
+            # invocation: when "drop" lands then ...
+            trigger_name = self.next().value
+        else:
+            trigger_target = self.parse_target()
+        condition = None
+        event = None
+        tok = self.peek()
+        if tok.type == ".":
+            # v0.2: a condition on a unit's property:
+            # when word[3].opacity >= 0.5 then rotate ...
+            self.next()
+            attr = self._expect_ident().lower()
+            attr = ALIASES.get(attr, attr)
+            if attr not in ATTRIBUTES:
+                self.error(
+                    f"a condition needs one of the prim attributes "
+                    f"({', '.join(sorted(ATTRIBUTES))}), not {attr!r}",
+                    tok,
+                )
+            if attr in ("color", "content"):
+                self.error(
+                    f"a condition on {attr} isn't a number -- conditions "
+                    f"compare numeric attributes (opacity, scale, rotation, "
+                    f"...) or use 'is visible' / 'is hidden'",
+                    tok,
+                )
+            op_tok = self.peek()
+            op = None
+            for cand in (">=", "<=", "==", "!=", ">", "<"):
+                if op_tok.type == cand or op_tok.value == cand:
+                    op = cand
+                    self.next()
+                    break
+            if op is None:
+                self.error(
+                    f"expected a comparison (>=, <=, >, <, ==, !=) but "
+                    f"found {op_tok.describe()}",
+                    op_tok,
+                )
+            val_tok = self._expect_number()
+            allowed = _CONDITION_UNITS[attr]
+            if val_tok.unit is not None and val_tok.unit not in allowed:
+                want = "a bare number" if None in allowed else ", ".join(
+                    sorted(u for u in allowed if u is not None))
+                self.error(
+                    f"a condition on {attr} is {want}, not "
+                    f"{val_tok.value}{val_tok.unit}",
+                    val_tok,
+                )
+            condition = {
+                "attribute": attr, "operator": op, "value": val_tok.value,
+            }
+            if val_tok.unit is not None:
+                condition["unit"] = val_tok.unit
+        elif self._is_kw(tok, "is"):
+            # when word[3] is visible then ...
+            self.next()
+            state = self._expect_ident().lower()
+            if state not in ("visible", "hidden"):
+                self.error(
+                    f"expected 'visible' or 'hidden' after 'is' but found "
+                    f"{state!r}",
+                    self.peek(),
+                )
+            condition = {"state": state}
+        elif tok.type == "IDENT" and tok.value.lower() in EVENTS:
+            event = self.next().value.lower()
+        else:
             self.error(
-                f"expected an event (lands, starts, ends) but found "
-                f"{event_tok.describe()}",
-                event_tok,
+                f"expected an event (lands, starts, ends), a condition "
+                f"(.opacity >= 0.5) or 'is visible' but found {tok.describe()}",
+                tok,
             )
-        event = self.next().value.lower()
         self._expect_kw("then")
         if self._is_kw(self.peek(), "create"):
             action = self._parse_create()
-        elif self._kw(self.peek()) in ATTRIBUTES:
+        elif self._kw(self.peek()) in ATTRIBUTES or self._kw(self.peek()) in ALIASES:
             action = self._parse_prim()
         else:
             self.error(
@@ -798,7 +941,10 @@ class Parser:
                 f"found {self.peek().describe()}",
                 self.peek(),
             )
-        return ast.Link(trigger_target=target, event=event, action=action, line=start.line)
+        return ast.Link(
+            trigger_target=trigger_target, trigger_name=trigger_name,
+            event=event, condition=condition, action=action, line=start.line,
+        )
 
     def _parse_create(self):
         start = self.peek()
@@ -858,11 +1004,18 @@ class Parser:
         moves = []
         if self.peek().type == "{":
             self.next()
-            inner = self._parse_body(allow_section=False, allow_use=False, allow_meta=False)
+            inner = self._parse_body(allow_section=False, allow_use=False,
+                                     allow_meta=False, allow_group=False)
             if inner.directives:
                 self.error(
-                    "create directives can't nest -- put the inner create "
-                    "in its own 'when ... then create ...' link",
+                    "directives can't nest inside a create -- put the inner "
+                    "create or build in its own 'when ... then ...' link",
+                    self.peek(),
+                )
+            if inner.links:
+                self.error(
+                    "links can't live inside a create -- put the link at "
+                    "the top of the strategy, playbook, or section",
                     self.peek(),
                 )
             moves = inner.moves
@@ -874,9 +1027,142 @@ class Parser:
             lifetime=lifetime, moves=moves, line=start.line,
         )
 
+    def _parse_build(self):
+        # v0.2: the build directive. build is a composite (translate +
+        # slot layout + persistence), not a prim, so it gets its own
+        # syntax: build <what> as <shape>, persist <scope> { prims... }
+        # the prims in the block ride along on each brick as it lands.
+        start = self.peek()
+        self._expect_kw("build")
+        if self._kw(self.peek()) in ("lines", "line", "words"):
+            target = self.parse_lyric_range()
+        elif self._is_kw(self.peek(), "group"):
+            self.next()
+            target = ast.Target(
+                kind="group", name=self._parse_bracket_or_bare_name(),
+            )
+        else:
+            target = self.parse_target()
+        shape = "square"
+        if self._is_kw(self.peek(), "as"):
+            self.next()
+            shape = self._expect_ident().lower()
+            if shape not in BUILD_SHAPES:
+                self.error(
+                    f"unknown build shape {shape!r} -- expected one of "
+                    f"{', '.join(sorted(BUILD_SHAPES))}",
+                    self.peek(),
+                )
+        persist = "section"
+        self._accept(",")
+        if self._is_kw(self.peek(), "persist"):
+            self.next()
+            persist = self._expect_ident().lower()
+            if persist not in BUILD_PERSISTS:
+                self.error(
+                    f"unknown persist scope {persist!r} -- expected one of "
+                    f"{', '.join(sorted(BUILD_PERSISTS))}",
+                    self.peek(),
+                )
+        moves = []
+        if self.peek().type == "{":
+            self.next()
+            inner = self._parse_body(allow_section=False, allow_use=False,
+                                     allow_meta=False, allow_group=False)
+            if inner.directives:
+                self.error(
+                    "directives can't nest inside a build -- put the inner "
+                    "create or build in its own 'when ... then ...' link",
+                    self.peek(),
+                )
+            if inner.links:
+                self.error(
+                    "links can't live inside a build -- put the link at "
+                    "the top of the strategy, playbook, or section",
+                    self.peek(),
+                )
+            moves = inner.moves
+            self._expect("}")
+        return ast.Build(
+            target=target, shape=shape, persist=persist,
+            moves=moves, line=start.line,
+        )
+
+    def _parse_sugar(self):
+        # v0.2: a bare system-treatment name is sugar for
+        # use "@system/<name>", with an optional target:
+        #   rgb-split
+        #   rgb-split on word[3]
+        tok = self.next()
+        name = tok.value
+        system_name = name if name in system_names() else name.replace("-", " ")
+        target = None
+        if self._is_kw(self.peek(), "on"):
+            self.next()
+            target = self.parse_target()
+        return ast.Use(strategy=system_name, version=None, target=target,
+                       namespace="system", line=tok.line)
+
+    def _split_qualified_name(self, raw, tok):
+        """Split a strategy reference into (namespace, name).
+
+        "@system/rgb-split" -> ("system", "rgb-split");
+        "@handle/strategy"  -> ("handle", "strategy");
+        "plain name"        -> (None, "plain name") -- workspace-first.
+        Validates @system/ against the built-in library and @handle/
+        against the registry when one was given.
+        """
+        if raw.startswith("@"):
+            if "/" not in raw:
+                self.error(
+                    'a qualified strategy name looks like '
+                    '"@system/rgb-split" or "@handle/strategy" -- a '
+                    'namespace, a slash, a name',
+                    tok,
+                )
+            ns, _, bare = raw[1:].partition("/")
+            if not ns or not bare or "/" in bare:
+                self.error(
+                    'a qualified strategy name looks like '
+                    '"@system/rgb-split" -- one namespace, one slash, '
+                    'one name',
+                    tok,
+                )
+            if ns == "system":
+                names = system_names()
+                if bare not in names:
+                    self.error(
+                        f'unknown system strategy "{bare}" -- the system '
+                        f'library has: {", ".join(sorted(names))}',
+                        tok,
+                    )
+            elif self.namespaces is not None:
+                if ns not in self.namespaces:
+                    self.error(
+                        f'unknown namespace "@{ns}" -- no registry entry '
+                        f'for it (pass --registry, or use the name '
+                        f'unqualified to resolve workspace-first)',
+                        tok,
+                    )
+                if bare not in self.namespaces[ns]:
+                    self.error(
+                        f'unknown strategy "{bare}" in namespace "@{ns}"',
+                        tok,
+                    )
+            return ns, bare
+        if "/" in raw:
+            self.error(
+                'a "/" in a strategy name needs a namespace, e.g. '
+                '"@system/rgb-split"',
+                tok,
+            )
+        return None, raw
+
     def _parse_use(self):
+        start = self.peek()
         self._expect_kw("use")
-        name = self._expect_string()
+        raw = self._expect_string()
+        namespace, name = self._split_qualified_name(raw, start)
         version = None
         if self._accept("@"):
             if self._is_kw(self.peek(), "version"):
@@ -891,26 +1177,56 @@ class Parser:
                         self.peek(),
                     )
                 version = int(m.group(1))
+        as_name = None
+        if self._is_kw(self.peek(), "as"):
+            self.next()
+            as_name = self._expect_string()
         target = None
         if self._is_kw(self.peek(), "on"):
             self.next()
             target = self.parse_target()
-        return ast.Use(strategy=name, version=version, target=target)
+        return ast.Use(strategy=name, version=version, target=target,
+                       namespace=namespace, as_name=as_name, line=start.line)
 
     def _parse_section(self):
         self._expect_kw("section")
         name = self._expect_name()
         self._expect(",")
-        rng = self.parse_lyric_range()
+        # v0.2: a section is a lyric range, a time range, or both.
+        # `section bridge, from 1:24 to 1:40 { ... }` has no lyric
+        # range at all -- its range is null in the JSON and the times
+        # are the section.
         time = None
-        if self._accept(","):
-            self._expect_kw("from")
+        if self._is_kw(self.peek(), "from"):
+            self.next()
             start = self._parse_time()
             self._expect_kw("to")
             end = self._parse_time()
+            if end <= start:
+                self.error(
+                    f"a section's end ({end}s) comes before its start "
+                    f"({start}s)",
+                    self.peek(),
+                )
+            rng = None
             time = (start, end)
+        else:
+            rng = self.parse_lyric_range()
+            if self._accept(","):
+                self._expect_kw("from")
+                start = self._parse_time()
+                self._expect_kw("to")
+                end = self._parse_time()
+                if end <= start:
+                    self.error(
+                        f"a section's end ({end}s) comes before its start "
+                        f"({start}s)",
+                        self.peek(),
+                    )
+                time = (start, end)
         self._expect("{")
-        body = self._parse_body(allow_section=False, allow_use=True, allow_meta=False)
+        body = self._parse_body(allow_section=False, allow_use=True,
+                                allow_meta=False, allow_group=False)
         self._expect("}")
         return ast.Section(
             name=name, range=rng, time=time, uses=body.uses,

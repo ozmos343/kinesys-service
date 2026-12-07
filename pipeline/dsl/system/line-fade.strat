@@ -1,0 +1,8 @@
+# line fade -- the calm default, the demo_song look: a slow opacity
+# fade on the line. system default.
+strategy "line fade" version 1 {
+  layout: line
+  target: line
+
+  opacity: 0 -> 1, stretch
+}

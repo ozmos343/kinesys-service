@@ -1,0 +1,10 @@
+# flicker -- system glitch treatment. approximation: a hard blink
+# down to near-invisible and back, with a gold flash. true flicker
+# timing (irregular, seeded) needs renderer support.
+strategy "flicker" version 1 {
+  layout: line
+  target: word
+
+  opacity: 1 -> 0.2, 0.05s fixed
+  color: white -> #ffd166, 0.05s fixed
+}

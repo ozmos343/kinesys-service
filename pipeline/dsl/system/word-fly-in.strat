@@ -1,0 +1,9 @@
+# word fly-in -- the fly-in video: a word flies up from below and
+# pops to full size. system default.
+strategy "word fly-in" version 1 {
+  layout: center-stack
+  target: word
+
+  position: y +180px -> 0px, 0.3s fixed, ease-out-cubic
+  scale: 1.4 -> 1.0, 0.3s fixed, ease-out-back
+}

@@ -1,0 +1,26 @@
+# namespaces -- a playbook: system strategies by namespace, a
+# time-only section, a build directive, and a link on a named
+# strategy invocation. the @handle/ use resolves against a registry
+# (or the service layer) -- it is recorded as-is when no registry
+# is given.
+playbook "namespaces" for song demo_song {
+  group hook = lines 23..30
+
+  section intro, lines 1..4 {
+    use "@system/line fade"
+    use "@system/word fly-in" on word[1]
+  }
+
+  section bridge, from 1:24 to 1:40 {
+    use "the slam" as "slam-1"
+    build group[hook] as square, persist section {
+      scale: 0.5 -> 1.0, 0.25s fixed, ease-out-back
+    }
+    when "slam-1" ends then create ring at word center, lifetime 0.8s
+  }
+
+  section outro, lines 39..44 {
+    use "@handle/kitchen sink"
+    when word[1] of line 39 is visible then scale: 1.0 -> 1.1, 0.2s fixed
+  }
+}

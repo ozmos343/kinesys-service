@@ -1,0 +1,12 @@
+# rgb-split -- system glitch treatment. approximation with layer-0
+# prims: a fast color snap toward cyan, a micro position shift, and
+# a dip in opacity, reading as a channel split. a true channel split
+# needs renderer support; this is the feel, not the effect.
+strategy "rgb-split" version 1 {
+  layout: line
+  target: word
+
+  color: white -> #00e5d0, 0.08s fixed
+  position: x 0px -> 4px, 0.08s fixed
+  opacity: 1 -> 0.9, 0.08s fixed
+}

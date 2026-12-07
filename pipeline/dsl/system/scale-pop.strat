@@ -1,0 +1,7 @@
+# scale pop -- a word pops huge, then settles. system default.
+strategy "scale pop" version 1 {
+  layout: center-stack
+  target: word
+
+  scale: 1.4 -> 1.0, 0.35s fixed, ease-out-back
+}

@@ -1,4 +1,4 @@
-"""Tokenizer for the kinetic typography DSL (v0.1).
+"""Tokenizer for the kinetic typography DSL (v0.2).
 
 Line-oriented: newlines are significant (they end statements) except
 inside parentheses and square brackets, where they are ignored.
@@ -11,7 +11,7 @@ Tokens:
   COLOR    #rgb or #rrggbb
   NEWLINE  end of a line (statement terminator)
   EOF
-  symbols  { } ( ) [ ] , : . .. @ -> =
+  symbols  { } ( ) [ ] , : . .. @ -> = >= <= == != > <
 
 A '#' starts a comment, except when it starts a color (#rgb / #rrggbb).
 """
@@ -177,18 +177,13 @@ def tokenize(source, filename="<string>"):
             continue
 
         two = source[i:i + 2]
-        if two == "->":
-            emit("->", "->", tline=line, tcol=col)
-            i += 2
-            col += 2
-            continue
-        if two == "..":
-            emit("..", "..", tline=line, tcol=col)
+        if two in ("->", "..", ">=", "<=", "==", "!="):
+            emit(two, two, tline=line, tcol=col)
             i += 2
             col += 2
             continue
 
-        if ch in "{}()[],:@=":
+        if ch in "{}()[],:@=><":
             if ch in "([":
                 paren_depth += 1
             elif ch in ")]":

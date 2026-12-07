@@ -1,10 +1,19 @@
-"""Compiler: DSL AST -> v2 staging-plan JSON.
+"""Compiler: DSL AST -> v2 staging-plan JSON (v0.2).
 
 The output shape is the v2 staging plan the playground exports: moves
-(prims), directives (creates), links, addresses, groups. It is a
+(prims), directives (creates, builds), links, addresses, groups. It is a
 superset of the explorer plan shape (``primitives-explorer-plan.json``:
 track / sections with label / prims / mode / lines / start / end) --
 sections keep their lyric ranges and the prim detail lives in moves.
+
+v0.2 additions are additive only, so every v0.1 file compiles to the
+same JSON it did before: a named prim adds a ``"name"`` key to its
+move; a qualified ``use`` adds ``"namespace"``; a named invocation
+adds ``"as"``; a strategy that layers other strategies adds a top
+level ``"uses"`` (only when non-empty); a link trigger can be a
+``{"kind": "named", ...}`` target or carry a ``"condition"`` instead
+of an ``"event"``; a build is a directive with ``"kind": "build"``;
+a time-only section has ``"range": null``.
 
 ASSUMPTIONS (the playground artifact itself isn't readable from here,
 so these are recorded, not verified -- playground import/export
@@ -24,18 +33,101 @@ FORMAT = "kinetic-staging-plan"
 FORMAT_VERSION = 2
 
 
-def compile_source(source, filename="<string>"):
-    """Parse DSL text and compile it to a staging-plan dict."""
+def compile_source(source, filename="<string>", namespaces=None):
+    """Parse DSL text and compile it to a staging-plan dict.
+
+    ``namespaces`` is an optional registry for @handle/ references:
+    {handle: {strategy, ...}}. See parser.parse_source.
+    """
     from .parser import parse_source
-    return compile_ast(parse_source(source, filename))
+    return compile_ast(
+        parse_source(source, filename, namespaces), filename=filename,
+    )
 
 
-def compile_ast(node):
+def compile_ast(node, filename=None):
+    _validate_names(node, filename)
     if isinstance(node, ast.Strategy):
         return _compile_strategy(node)
     if isinstance(node, ast.Playbook):
         return _compile_playbook(node)
     raise DSLError(f"cannot compile {type(node).__name__}")
+
+
+def _validate_names(node, filename=None):
+    """Check that every name a link refers to is actually declared.
+
+    Names live in one scope per body: a strategy's body, a playbook's
+    top level, or one section. A section link may refer to names from
+    its own section or the playbook top level (the section's own name
+    wins on a clash). A link that names something that doesn't exist,
+    and a name declared twice in one scope, are both errors -- the
+    alternative is a video that silently does nothing, or does the
+    wrong thing. Forward references work: a link may name a prim
+    declared later in the same body.
+    """
+    if isinstance(node, ast.Strategy):
+        names = _collect_scope_names(
+            node.moves, node.directives, node.links, node.uses, filename,
+        )
+        _check_links(node.links, names, filename, "strategy")
+    elif isinstance(node, ast.Playbook):
+        top = _collect_scope_names(
+            node.moves, node.directives, node.links, node.uses, filename,
+        )
+        _check_links(node.links, top, filename, "playbook")
+        for section in node.sections:
+            sec = _collect_scope_names(
+                section.moves, section.directives, section.links,
+                section.uses, filename,
+            )
+            merged = dict(top)
+            merged.update(sec)
+            _check_links(
+                section.links, merged, filename,
+                f'section "{section.name}"',
+            )
+
+
+def _collect_scope_names(moves, directives, links, uses, filename):
+    names = {}
+
+    def add(name, line):
+        if name in names:
+            raise DSLError(
+                f'"{name}" is already named in this scope (first named '
+                f"at line {names[name]})",
+                filename, line,
+            )
+        names[name] = line
+
+    def collect_prims(prims):
+        for prim in prims:
+            if prim.name:
+                add(prim.name, prim.line)
+
+    collect_prims(moves)
+    for d in directives:
+        if isinstance(d, (ast.Create, ast.Build)):
+            collect_prims(d.moves)
+    for link in links:
+        if isinstance(link.action, ast.Create):
+            collect_prims(link.action.moves)
+    for use in uses:
+        if use.as_name:
+            add(use.as_name, use.line)
+    return names
+
+
+def _check_links(links, names, filename, scope_label):
+    for link in links:
+        if link.trigger_name is not None and link.trigger_name not in names:
+            raise DSLError(
+                f'unknown prim or invocation "{link.trigger_name}" -- no '
+                f"prim or strategy invocation named that in this "
+                f"{scope_label}",
+                filename, link.line,
+            )
 
 
 def _num(value):
@@ -126,6 +218,8 @@ def _prim_json(prim, default_granularity="word", default_target_json=None):
         "attribute": prim.attribute,
         "target": target_json,
     }
+    if prim.name is not None:
+        out["name"] = prim.name
     out.update(_value_json(prim.attribute, prim.value))
     out["duration"] = _duration_json(prim.duration_mode, prim.duration_value)
     out["easing"] = prim.easing
@@ -167,6 +261,46 @@ def _create_json(create):
     }
 
 
+def _build_json(build):
+    # v0.2: a build directive. the target is a lyric-range dict or a
+    # general target (group, ...); the moves ride along on each brick.
+    if isinstance(build.target, dict):
+        target_json = dict(build.target)
+    else:
+        target_json = _target_json(build.target)
+    return {
+        "kind": "build",
+        "target": target_json,
+        "shape": build.shape,
+        "persist": build.persist,
+        "moves": [
+            _prim_json(m, default_target_json={"granularity": "word"})
+            for m in build.moves
+        ],
+    }
+
+
+def _directive_json(directive):
+    if isinstance(directive, ast.Create):
+        return _create_json(directive)
+    if isinstance(directive, ast.Build):
+        return _build_json(directive)
+    raise DSLError(f"cannot compile directive {type(directive).__name__}")
+
+
+def _condition_json(condition):
+    if "state" in condition:
+        return {"state": condition["state"]}
+    out = {
+        "attribute": condition["attribute"],
+        "operator": condition["operator"],
+        "value": _num(condition["value"]),
+    }
+    if condition.get("unit") is not None:
+        out["unit"] = condition["unit"]
+    return out
+
+
 def _link_json(link):
     action = link.action
     if isinstance(action, ast.Prim):
@@ -175,18 +309,28 @@ def _link_json(link):
         action_json = _create_json(action)
     else:
         raise DSLError(f"cannot compile link action {type(action).__name__}")
+    if link.trigger_name is not None:
+        target_json = {"kind": "named", "name": link.trigger_name}
+    else:
+        target_json = _target_json(link.trigger_target)
+    trigger = {"target": target_json}
+    if link.condition is not None:
+        trigger["condition"] = _condition_json(link.condition)
+    else:
+        trigger["event"] = link.event
     return {
         "kind": "link",
-        "trigger": {
-            "target": _target_json(link.trigger_target),
-            "event": link.event,
-        },
+        "trigger": trigger,
         "action": action_json,
     }
 
 
 def _use_json(use):
     out = {"strategy": use.strategy, "version": use.version}
+    if use.namespace is not None:
+        out["namespace"] = use.namespace
+    if use.as_name is not None:
+        out["as"] = use.as_name
     if use.target is not None:
         out["target"] = _target_json(use.target)
     return out
@@ -199,7 +343,7 @@ def _group_json(group):
 def _body_json(moves, directives, links, default_granularity="word"):
     return {
         "moves": [_prim_json(m, default_granularity) for m in moves],
-        "directives": [_create_json(d) for d in directives],
+        "directives": [_directive_json(d) for d in directives],
         "links": [_link_json(l) for l in links],
     }
 
@@ -223,13 +367,20 @@ def _compile_strategy(node):
         node.moves, node.directives, node.links,
         default_granularity=node.default_target or "word",
     ))
+    # v0.2: a strategy can layer other strategies on (system or
+    # workspace). only present when the strategy actually uses any,
+    # so v0.1 files compile byte-identical.
+    if node.uses:
+        out["uses"] = [_use_json(u) for u in node.uses]
     return out
 
 
 def _section_json(section):
     out = {
         "name": section.name,
-        "range": dict(section.range),
+        # v0.2: a time-only section has no lyric range -- null, not
+        # an object. the times are the section.
+        "range": dict(section.range) if section.range is not None else None,
         "time": (
             {"start": _num(section.time[0]), "end": _num(section.time[1])}
             if section.time is not None else None
@@ -241,7 +392,7 @@ def _section_json(section):
 
 
 def _compile_playbook(node):
-    return {
+    out = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
         "kind": "playbook",
@@ -251,3 +402,11 @@ def _compile_playbook(node):
         "uses": [_use_json(u) for u in node.uses],
         "sections": [_section_json(s) for s in node.sections],
     }
+    # v0.2: song-wide moves/directives/links at the top of a playbook
+    # were parsed in v0.1 but silently dropped. they are kept now, and
+    # only present when the playbook actually has any.
+    body = _body_json(node.moves, node.directives, node.links)
+    for key in ("moves", "directives", "links"):
+        if body[key]:
+            out[key] = body[key]
+    return out

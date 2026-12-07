@@ -1,0 +1,8 @@
+# tracking spread -- letters spread apart over the word's duration,
+# then close back up. system default.
+strategy "tracking spread" version 1 {
+  layout: line
+  target: word
+
+  tracking: 0px -> 26px, stretch
+}

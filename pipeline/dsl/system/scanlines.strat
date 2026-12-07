@@ -1,0 +1,10 @@
+# scanlines -- system glitch treatment. approximation: a soft blur
+# and a dim pass, suggesting the darkened lines of a scanline
+# overlay. true scanlines need renderer support.
+strategy "scanlines" version 1 {
+  layout: line
+  target: word
+
+  blur: 0px -> 1px, 0.15s fixed
+  opacity: 1 -> 0.7, 0.15s fixed
+}
