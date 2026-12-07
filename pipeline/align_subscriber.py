@@ -67,13 +67,14 @@ def log(msg):
           f"{msg}", flush=True)
 
 
-def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=3):
+def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=4):
     """One API call. Returns (status, parsed_json_or_bytes).
     Retries transient transport failures (the VM egress drops
     connections mid-response: IncompleteRead, RemoteDisconnected)
-    up to `tries` times — a truncated 6MB audio download should
-    not abort the whole catch-up queue. HTTP statuses are
-    returned, never retried."""
+    up to `tries` times. The retry sleeps spread over ~45s
+    because the egress fails in bursts of tens of seconds — a
+    2s retry spacing burns all attempts inside one bad window.
+    HTTP statuses are returned, never retried."""
     url = BASE.rstrip("/") + path
     data = None
     headers = {"User-Agent": "kinesys-align-subscriber/0.6.0"}
@@ -97,7 +98,7 @@ def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=3):
                 http.client.HTTPException) as exc:
             last_exc = exc
             if attempt + 1 < tries:
-                time.sleep(2)
+                time.sleep((3, 10, 30)[attempt])
     raise ConnectionError(f"{method} {path}: {last_exc}")
 
 
