@@ -93,7 +93,22 @@ def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=4):
                     return resp.status, json.loads(raw)
                 return resp.status, raw
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
+            # The error body itself can be truncated mid-read
+            # (IncompleteRead from exc.read() escapes the retry
+            # loop — it runs in the handler, not the try). Read it
+            # defensively; a 502/503/504 from a loaded box is
+            # transient and gets retried like a dropped
+            # connection, other statuses are returned.
+            try:
+                body = exc.read()
+            except Exception:
+                body = b""
+            if exc.code in (502, 503, 504) and attempt + 1 < tries:
+                last_exc = ConnectionError(
+                    f"{method} {path}: HTTP {exc.code}")
+                time.sleep((3, 10, 30)[attempt])
+                continue
+            return exc.code, body
         except (urllib.error.URLError, TimeoutError,
                 http.client.HTTPException) as exc:
             last_exc = exc
