@@ -336,3 +336,97 @@ elements a frame), while the default driver is ffmpeg-bound
 the encoder). Both jobs' clips cover only ~4 sung lines (the rest
 of the 75-line sheet interpolates) — expected for a 30s clip, and
 irrelevant to the timing question. Commit `099d69d`.
+
+## live log — tail a render as it runs (0.8.9, Dec 8, 2026)
+
+Oz asked for a live running log for each track: something one can
+tail while the encoding runs and see what it's doing as it's doing
+it. The lines already existed (the render loop prints progress
+with flush=True every 1200 frames, plus phase lines and the
+summary at finish; the worker appends every step's stdout/stderr
+to the job's log.txt) — what didn't exist was any way to read
+log.txt while the job runs.
+
+New endpoints (server.py):
+- `GET /jobs/{id}/log` — the log text so far, plain text. The
+  dumb-client half: curl it mid-render and it grows; open it with
+  JS off. 404 for an unknown job.
+- `GET /jobs/{id}/log/stream` — SSE: replays every line so far
+  (id = 1-based line number), then tails the file and emits each
+  new line as it lands. A reconnect sends Last-Event-ID (header
+  or ?last_event_id=) and replays only from the next line — no
+  loss, no full duplication. When the job reaches a terminal
+  state the stream drains the last lines, emits a `done` event
+  carrying the final status, and closes, so the client knows the
+  log is complete. `: ping` heartbeat every 15s. Same shape as
+  GET /events; the Caddy :8001 block already carries
+  flush_interval -1 (verified live on the box), so the stream is
+  not buffered behind the proxy. CORS follows the sibling job
+  GETs (added to _CORS_PATHS — GET + OPTIONS, never a
+  cross-origin write).
+
+One real fix underneath: the renderers print most staging lines
+without flush=True, and a Python child writing to a file buffers
+stdout in 8KB blocks — those lines would only have reached
+log.txt in bursts or at exit, so the tail would have shown
+nothing during staging. `worker._run_step` now passes
+PYTHONUNBUFFERED=1 to every pipeline step, so every print lands
+in the file as it happens. That is the change that makes the tail
+actually live; the endpoints alone would have shown the
+flush=True progress lines only.
+
+Upload page (static/index.html, served by the service): the job
+view gains a live log panel under the timeline. It opens an
+EventSource to the stream when the job is submitted, appends each
+line as it arrives (auto-scrolls), and shows "— complete" when
+the `done` event lands. If the stream can't stay up, it falls
+back to polling GET /jobs/{id}/log every 3s (the browser's
+auto-reconnect gets 5s to recover first — it resumes from
+Last-Event-ID). The existing status polling and six-stage
+timeline are untouched; the panel is additive.
+
+Verified locally before deploy (scratch venv + uvicorn on
+127.0.0.1:8101, fake job): pollable log returns the text, 404
+for an unknown job, CORS headers on the preflight; replay emits
+ids 1..N in order; two appended lines arrive live as the next
+ids; a reconnect with Last-Event-ID: 5 emits only id 6; a fresh
+connect after the job is done replays everything, then the
+`done` event, then the server closes the stream (curl exits 0).
+
+Deploy: queue 0, no job non-terminal at the pre-deploy check, so
+the restart killed nothing. Deployed via ./deploy.sh; health
+0.8.9, queue 0, upload page 200. Commits `74236a3` (endpoints +
+unbuffered child output) and `9803919` (upload page panel).
+
+Live verification, job `860251fdc4b2` (full dj-guest, 267s,
+dj-guest-proof.play, render_plan; transcribe a cache hit, 0s,
+aligned timings from whisperx):
+- Stream connected at submit: replayed 393 lines immediately
+  (transcribe / align / staging — including the section lines and
+  `elements=1586 staged_words=654`, which are non-flush prints
+  and would previously have been invisible until the render
+  ended), then live: frame 0, frame 1200 (elapsed 21s), frame
+  2400 (45s) — each arriving during the render, not in a burst
+  at the end.
+- Reconnect mid-render with Last-Event-ID: 395 → only ids 396
+  (frame 3600) and 397 (frame 4800) arrived, plus a `: ping`
+  heartbeat between them. No loss, no duplication.
+- Render 134.3s, slowest phase frame_loop_cpu (74.4s of
+  132.5s); the stream's final lines were ids 408–410
+  (`--- rendering done in 134.3s ---`, the breakdown line,
+  `=== job done ===`), then `event: done` `{"status": "done"}`
+  and the server closed the stream. The pollable log at the end
+  is 410 lines — exactly the stream's 410 ids, so both reads
+  agree. Video 200.
+- Regressions: builder turn valid (`replace` via the tool);
+  timeline all six stages done; song payload 75 lines, aligned
+  timings (?job= loading intact); gigglebitch root 200.
+
+Not verified live in a browser: the cloud browser cannot reach
+:8001, so the upload page's panel was verified to the served-HTML
+level (the page carries the log panel + EventSource wiring) —
+the live click-through (submit, watch lines arrive) needs oz's
+phone. Progress lines stay every 1200 frames (50s of video, ~24s
+of wall time at ~50fps), so a clip under 50s of video shows
+stage markers and the finish summary live, but no mid-loop
+progress lines — that cadence was deliberately left alone.
