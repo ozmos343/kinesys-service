@@ -29,6 +29,12 @@
   #status dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; font-size: 14px; color: #aaa; margin: 12px 0; }
   #status dt { color: #666; }
   #status a { color: #00ff66; }
+  /* live log: the job's log.txt tailed live (SSE) with a plain-text
+     poll fallback — see the script's startLog. */
+  #logwrap { margin-top: 20px; }
+  #logwrap h3 { font-size: 14px; margin: 0 0 6px; color: #aaa; font-weight: 600; }
+  #logwrap h3 span { font-weight: 400; }
+  #log { background: #0a0a0a; border: 1px solid #222; border-radius: 6px; padding: 12px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; color: #b8b8b8; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow-y: auto; margin: 0; }
   /* the timeline: six plain-language stages, driven by the job's
      real state (GET /jobs/{id} -> timeline.stages). */
   #timeline { list-style: none; margin: 12px 0 0; padding: 0; }
@@ -98,6 +104,10 @@
     <dl id="facts"></dl>
     <p id="err" class="err"></p>
     <p id="links"></p>
+    <div id="logwrap" style="display:none">
+      <h3>live log <span id="logstate"></span></h3>
+      <pre id="log"></pre>
+    </div>
   </div>
 
   <p class="note">slice 1: one job at a time on the box, so a render takes a few minutes (whisper timings + 24fps frames). the video renders with the default fly-in/scale strategy unless you attach a .play/.strat — then it renders from your playbook. timings are cached by audio, so a re-upload is instant, and the timings get refined in the background (whisperx) — the composer offers the refined timings when they land. no account needed yet.</p>
@@ -158,6 +168,67 @@ function renderTimeline(tl) {
     comp.innerHTML = '';
   }
 }
+// Live log: tail the job's log.txt while it runs. The stream
+// (GET /jobs/{id}/log/stream, SSE) replays every line so far,
+// then pushes each new line as it lands; a reconnect resumes from
+// the last line id, so nothing is lost or duplicated. When the
+// job finishes the server sends a `done` event and closes the
+// stream — the panel then holds the complete log. If the stream
+// can't stay up, fall back to polling the plain-text endpoint
+// (GET /jobs/{id}/log), which replays the whole log each time.
+let logSource = null, logDone = false;
+let logFallbackTimer = null, logFallbackCheck = null, jobTerminal = false;
+function logLine(line) {
+  const el = $('log');
+  el.textContent += line + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function fetchLogText(id) {
+  fetch('/jobs/' + id + '/log').then(r => {
+    if (!r.ok) return undefined;
+    return r.text();
+  }).then(t => {
+    if (t === undefined) return;
+    $('log').textContent = t;
+    $('log').scrollTop = $('log').scrollHeight;
+  }).catch(() => { /* next poll retries */ });
+}
+function pollLogText(id) {
+  fetchLogText(id);
+  if (jobTerminal) { logFallbackTimer = null; return; }
+  logFallbackTimer = setTimeout(() => pollLogText(id), 3000);
+}
+function startLog(id) {
+  $('logwrap').style.display = 'block';
+  $('log').textContent = '';
+  logDone = false; jobTerminal = false;
+  $('logstate').textContent = '— live';
+  if (!('EventSource' in window)) { pollLogText(id); return; }
+  logSource = new EventSource('/jobs/' + id + '/log/stream');
+  logSource.onopen = () => {
+    if (logFallbackCheck) { clearTimeout(logFallbackCheck); logFallbackCheck = null; }
+    $('logstate').textContent = '— live';
+  };
+  logSource.onmessage = e => logLine(e.data);
+  logSource.addEventListener('done', () => {
+    logSource.close(); logSource = null; logDone = true;
+    $('logstate').textContent = '— complete';
+  });
+  logSource.onerror = () => {
+    // The browser auto-reconnects with Last-Event-ID — give it a
+    // few seconds before giving up on the stream and falling back
+    // to polling the plain-text endpoint.
+    if (logFallbackCheck || logDone) return;
+    logFallbackCheck = setTimeout(() => {
+      logFallbackCheck = null;
+      if (logDone) return;
+      if (logSource && logSource.readyState === 1) return; // it came back
+      if (logSource) { logSource.close(); logSource = null; }
+      $('logstate').textContent = '— polling (stream unavailable)';
+      pollLogText(id);
+    }, 5000);
+  };
+}
 async function poll(id) {
   const r = await fetch('/jobs/' + id);
   const j = await r.json();
@@ -177,7 +248,7 @@ async function poll(id) {
   $('links').innerHTML = j.status === 'done'
     ? '<a href="/jobs/' + id + '/video" download>download video (mp4)</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/timings">timings</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/alignment">alignment</a> &nbsp;·&nbsp; <a href="/jobs/' + id + '/plan">plan</a>'
     : '';
-  if (j.status === 'done' || j.status === 'failed') { clearInterval(pollTimer); pollTimer = null; }
+  if (j.status === 'done' || j.status === 'failed') { jobTerminal = true; clearInterval(pollTimer); pollTimer = null; }
 }
 
 $('form').addEventListener('submit', async e => {
@@ -211,6 +282,7 @@ $('form').addEventListener('submit', async e => {
     if (!r.ok) throw new Error(j.detail || ('upload failed: ' + r.status));
     $('submit').textContent = 'render my video';
     poll(j.job_id);
+    startLog(j.job_id);
     pollTimer = setInterval(() => poll(j.job_id), 3000);
   } catch (err) {
     $('status').style.display = 'block';
