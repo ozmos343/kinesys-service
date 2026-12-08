@@ -1055,11 +1055,14 @@ class Parser:
                 )
         persist = "section"
         arc_radius = arc_sweep = arc_center = arc_orientation = None
+        arc_flip = False
         # arc clauses: comma-separated, between the shape and persist,
         # arc builds only. radius px (default 400), sweep deg (default
         # 90), center (x, y) (default stage centre), orientation
-        # tangent (default) | upright. bounds are checked here so a bad
-        # value fails at compile time with its location, not mid-render.
+        # tangent (default) | upright, flip (bare clause, default off
+        # — a smile instead of a rainbow). bounds are checked here so
+        # a bad value fails at compile time with its location, not
+        # mid-render.
         while self.peek().type == ",":
             nxt = self.peek(1)
             if nxt.type == "IDENT" and nxt.value.lower() == "persist":
@@ -1118,11 +1121,22 @@ class Parser:
                         f"unknown arc orientation "
                         f"{arc_orientation!r} -- expected tangent or "
                         f"upright", kw)
+            elif self._is_kw(kw, "flip"):
+                # bare clause, no value: a smile (bottom of the
+                # circle) instead of a rainbow.
+                if shape != "arc":
+                    self.error(
+                        "flip only applies to an arc build -- this "
+                        f"build is {shape!r}", kw)
+                self.next()
+                if arc_flip:
+                    self.error("flip given twice in one arc build", kw)
+                arc_flip = True
             else:
                 self.error(
                     f"unknown clause {kw.value!r} in a build -- "
-                    f"expected radius, sweep, center, or orientation "
-                    f"(arc builds) or persist", kw)
+                    f"expected radius, sweep, center, orientation, or "
+                    f"flip (arc builds) or persist", kw)
         self._accept(",")
         if self._is_kw(self.peek(), "persist"):
             self.next()
@@ -1157,6 +1171,7 @@ class Parser:
             moves=moves, line=start.line,
             arc_radius=arc_radius, arc_sweep=arc_sweep,
             arc_center=arc_center, arc_orientation=arc_orientation,
+            arc_flip=arc_flip,
         )
 
     def _parse_sugar(self):

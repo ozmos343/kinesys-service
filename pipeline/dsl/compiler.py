@@ -294,6 +294,9 @@ def _build_json(build):
                 "y": _numval(build.arc_center["y"]),
             } if build.arc_center is not None else None,
             "orientation": build.arc_orientation or "tangent",
+            # 0.8.4: flip mirrors the arc to the bottom of its
+            # circle (a smile); False when unwritten.
+            "flip": bool(build.arc_flip),
         }
     return out
 

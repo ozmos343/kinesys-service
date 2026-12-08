@@ -82,11 +82,13 @@ class Build:
     # arc only (0.8.3): radius px, sweep deg, center (x, y) coords,
     # orientation tangent | upright. None = not written; the compiler
     # fills the radius/sweep/orientation defaults, the renderer the
-    # centre default (stage centre).
+    # centre default (stage centre). flip (0.8.4): bare clause, a
+    # smile (bottom of the circle) instead of a rainbow.
     arc_radius: object = None     # NumVal | None
     arc_sweep: object = None      # NumVal | None
     arc_center: object = None     # {"x": NumVal, "y": NumVal} | None
     arc_orientation: str | None = None
+    arc_flip: bool = False
 
 
 @dataclass

@@ -656,6 +656,7 @@ class TestBuildDirective(unittest.TestCase):
             "sweep": {"value": 90, "unit": "deg"},
             "center": None,
             "orientation": "tangent",
+            "flip": False,
         })
 
     def test_build_word_range_target(self):
@@ -702,11 +703,13 @@ class TestBuildDirective(unittest.TestCase):
             "center": {"x": {"value": 512, "unit": "px"},
                        "y": {"value": 600, "unit": "px"}},
             "orientation": "upright",
+            "flip": False,
         })
 
     def test_build_arc_defaults(self):
         # bare `as arc`: radius 400, sweep 90, stage centre (None
-        # here — the renderer defaults it), orientation tangent.
+        # here — the renderer defaults it), orientation tangent,
+        # flip off.
         plan = self._playbook(
             '  section hook, lines 23..30 {\n'
             '    build lines 23..30 as arc, persist section\n'
@@ -719,6 +722,7 @@ class TestBuildDirective(unittest.TestCase):
             "sweep": {"value": 90, "unit": "deg"},
             "center": None,
             "orientation": "tangent",
+            "flip": False,
         })
 
     def test_build_arc_bad_radius_is_an_error(self):
@@ -750,6 +754,56 @@ class TestBuildDirective(unittest.TestCase):
                 '  }\n'
             )
         self.assertIn("unknown arc orientation", str(ctx.exception))
+
+    def test_build_arc_flip_compiles(self):
+        # 0.8.4: bare `flip` clause — a smile (bottom of the
+        # circle) instead of a rainbow. carried into the JSON.
+        plan = self._playbook(
+            '  section hook, lines 23..30 {\n'
+            '    build lines 23..30 as arc, radius 400, sweep 180, '
+            'flip, persist section\n'
+            '  }\n'
+        )
+        build = plan["sections"][0]["directives"][0]
+        self.assertEqual(build["shape"], "arc")
+        self.assertEqual(build["arc"], {
+            "radius": {"value": 400, "unit": "px"},
+            "sweep": {"value": 180, "unit": "deg"},
+            "center": None,
+            "orientation": "tangent",
+            "flip": True,
+        })
+
+    def test_build_arc_flip_with_upright_compiles(self):
+        # flip composes with orientation upright: unrotated words
+        # placed on the smile.
+        plan = self._playbook(
+            '  section hook, lines 23..30 {\n'
+            '    build lines 23..30 as arc, flip, orientation '
+            'upright, persist section\n'
+            '  }\n'
+        )
+        build = plan["sections"][0]["directives"][0]
+        self.assertEqual(build["arc"]["flip"], True)
+        self.assertEqual(build["arc"]["orientation"], "upright")
+
+    def test_build_arc_flip_on_square_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  section intro, lines 1..4 {\n'
+                '    build lines 1..4 as square, flip\n'
+                '  }\n'
+            )
+        self.assertIn("only applies to an arc build", str(ctx.exception))
+
+    def test_build_arc_flip_twice_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  section hook, lines 23..30 {\n'
+                '    build lines 23..30 as arc, flip, flip\n'
+                '  }\n'
+            )
+        self.assertIn("flip given twice", str(ctx.exception))
 
     def test_build_arc_clause_on_square_is_an_error(self):
         with self.assertRaises(DSLError) as ctx:

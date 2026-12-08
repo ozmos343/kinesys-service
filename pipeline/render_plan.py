@@ -79,10 +79,10 @@ Composition rules (decisions taken here, flagged in the test record):
     block's prims carry the landing, e.g. slide-from-left vs
     rise-from-below). arc is its own slot layout (one circular arc,
     all the target's words in sung order — radius/sweep/center/
-    orientation, see _arc_slots; the arc was removed from the grammar
-    in 0.8.2 for want of geometry and implemented in 0.8.3 with the
-    geometry the spec now defines). layout ``pun`` is an error (it
-    needs an asset). create ``svg``/``formula`` units are errors;
+    orientation, flip (0.8.4) mirrors it to a smile; see _arc_slots;
+    the arc was removed from the grammar in 0.8.2 for want of
+    geometry and implemented in 0.8.3 with the geometry the spec now
+    defines). layout ``pun`` is an error (it needs an asset). create ``svg``/``formula`` units are errors;
     create ``dust``/``ring`` use kinetic.py's spawn helpers with the
     block's moves layered on top.
   - a link fires once, at build time: the trigger time is computed
@@ -124,7 +124,8 @@ Coverage matrix (v0.2 feature -> status):
   build arc                                     implemented (one
                                                 circular arc, words by
                                                 width, tangent or
-                                                upright; 0.8.3)
+                                                upright, flip for a
+                                                smile; 0.8.3, flip 0.8.4)
   build persist section / song / phrase         implemented
   layout line / center-stack / structure        implemented
   layout pun                                    ERROR (needs asset)
@@ -1268,19 +1269,22 @@ def _arc_num(arc, key, default):
 
 def _arc_slots(ctx, widxs, arc):
     """Slot layout for an arc build: all the target's words on ONE
-    circular arc, in sung order, centred on 12 o'clock. Returns
-    {word_idx: (cx, cy, size, rotation_deg)} where rotation is the
-    tangent angle (0 for upright). The arc is the part of a circle of
-    radius `radius` around `center` (default the stage centre);
-    `sweep` is the total angle in degrees (default 90). Words are
-    spaced by rendered width: a word of width w takes w / radius
-    radians, one space-width gap between words, the whole run centred
-    on the arc. Font size is fitted like _fit_line_rows: the largest
-    size whose run fits inside the sweep wins, floor 24px."""
+    circular arc, in sung order, centred on 12 o'clock — or on 6
+    o'clock when `flip` is set (a smile instead of a rainbow).
+    Returns {word_idx: (cx, cy, size, rotation_deg)} where rotation
+    is the tangent angle (0 for upright). The arc is the part of a
+    circle of radius `radius` around `center` (default the stage
+    centre); `sweep` is the total angle in degrees (default 90).
+    Words are spaced by rendered width: a word of width w takes
+    w / radius radians, one space-width gap between words, the whole
+    run centred on the arc. Font size is fitted like _fit_line_rows:
+    the largest size whose run fits inside the sweep wins, floor
+    24px."""
     arc = arc or {}
     radius = _arc_num(arc, "radius", 400)
     sweep = _arc_num(arc, "sweep", 90)
     orient = arc.get("orientation") or "tangent"
+    flip = bool(arc.get("flip", False))
     if radius <= 0:
         raise RenderPlanError(f"arc radius must be > 0, not {radius}")
     if not 0 < sweep <= 360:
@@ -1323,11 +1327,18 @@ def _arc_slots(ctx, widxs, arc):
         span = w / radius
         mid = theta + span / 2.0
         x = cx0 + radius * math.sin(mid)
-        y = cy0 - radius * math.cos(mid)
+        # flip mirrors the arc across the horizontal axis through the
+        # centre: the smile is the bottom of the same circle,
+        # symmetric about 6 o'clock.
+        y = cy0 + radius * math.cos(mid) if flip \
+            else cy0 - radius * math.cos(mid)
         # tangent: the baseline follows the arc. a word at angle mid
         # clockwise from 12 o'clock has its tangent tilted mid
-        # clockwise, and PIL rotates counter-clockwise, so -mid.
-        rot = -math.degrees(mid) if orient == "tangent" else 0.0
+        # clockwise, and PIL rotates counter-clockwise, so -mid. on
+        # the flipped (bottom) arc the tangent tilts mid the other
+        # way, so +mid.
+        rot = (math.degrees(mid) if flip else -math.degrees(mid)) \
+            if orient == "tangent" else 0.0
         slots[i] = (x, y, size, rot)
         theta += span + space / radius
     return slots

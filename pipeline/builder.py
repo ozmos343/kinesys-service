@@ -139,7 +139,8 @@ RULES:
   target's words on one circular arc: `build lines 5..22 as arc, radius
   400, sweep 90, persist section` (radius px default 400, sweep degrees
   default 90, optional center (x, y) default stage centre, orientation
-  tangent default | upright).
+  tangent default | upright, flip (bare clause) for a smile instead of
+  a rainbow).
 - Named prims: `prim "drop" = rotation: pivot (50%, -120%), -38deg -> 0deg, 0.35s
   fixed, ease-out-back`, then `when "drop" lands then ...`.
 - Groups: `group hook = lines 23..30` (several ranges allowed, comma-separated),
