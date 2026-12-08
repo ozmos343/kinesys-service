@@ -355,6 +355,27 @@ def run_job(job_id):
         py = sys.executable
 
         _transcribe(job_id, status, job, audio, lyrics, words, py)
+        # First-word intro clamp (0.8.8, D1): Groq merges a long
+        # instrumental intro into segment 1 and stamps word 1 with
+        # the segment start, so the word spans the intro and the
+        # renderer stages it from t=0. Clamp it here — after every
+        # transcribe path (groq / local / cache) and before align —
+        # so the alignment and the renderer both see the corrected
+        # window. The cache keeps the raw transcription; the clamp
+        # is deterministic and re-applies on every load. A fixup
+        # failure never fails the job (the unclamped timings are
+        # still renderable, just wrong at the intro).
+        try:
+            from word_fixups import clamp_first_word_intro
+            with open(words, encoding="utf-8") as f:
+                wd_raw = json.load(f)
+            _clamped, note = clamp_first_word_intro(wd_raw)
+            if note:
+                with open(words, "w") as f:
+                    json.dump(wd_raw, f, indent=1)
+                _log(job_id, f"--- timings fixup: {note} ---\n")
+        except Exception as exc:  # noqa: BLE001 — never fail a job
+            _log(job_id, f"--- timings fixup skipped ({exc}) ---\n")
         wd = json.load(open(words))
         status["counts"] = {"words": len(wd["words"]),
                             "segments": len(wd["segments"]),

@@ -1443,18 +1443,36 @@ def apply_build(ctx, build, scope_words, scope_lines, section_end,
             cx, cy, size = _slot_for_word_structure(ctx, wi)
             rot = 0.0
         color = _color(ctx.colors, wd["voice"])
-        img, _tw = text_image(wd["word"], ctx.font, size, color)
-        el = Element(img, cx, cy, wd["start"], clear + OUT_DUR,
-                     color=color, base_rotation=rot,
-                     tag=f"brick:{wd['word']}")
-        el.set_text_spec(wd["word"], ctx.font, size)
-        el._layout = "structure"
-        el._slot = (cx, cy)
-        el._size = size
-        el._word_idx = wi
-        _fade_out(el, clear)
-        ctx.by_key.setdefault(("brick", wi), el)
-        ctx.register(wi, el)
+        # A brick IS the word's element (the module rule: an element
+        # is identified by (granularity, unit); the first layout to
+        # claim a unit wins its slot and later prims compose onto
+        # it). Bricks were keyed ("brick", wi), so a later link
+        # trigger or link action calling ensure_word_element()
+        # missed the brick and built a second, full-size
+        # center-stack element for the same word — ~6x the brick's
+        # size, flashing at frame centre from the word's start until
+        # the next word (0.8.8, D3 — Dec 8, 2026: 21 words in dj -
+        # stupid people, incl. "stories," at 46s). Keying bricks as
+        # ("word", wi) makes links compose onto the brick instead.
+        existing = ctx.by_key.get(("word", wi))
+        if existing is not None:
+            el = existing
+            ctx.note(f"word {wi} ({wd['word']!r}) already laid out "
+                     f"as {getattr(el, '_layout', '?')}; build prims "
+                     "compose on the existing element")
+        else:
+            img, _tw = text_image(wd["word"], ctx.font, size, color)
+            el = Element(img, cx, cy, wd["start"], clear + OUT_DUR,
+                         color=color, base_rotation=rot,
+                         tag=f"brick:{wd['word']}")
+            el.set_text_spec(wd["word"], ctx.font, size)
+            el._layout = "structure"
+            el._slot = (cx, cy)
+            el._size = size
+            el._word_idx = wi
+            _fade_out(el, clear)
+            ctx.by_key[("word", wi)] = el
+            ctx.register(wi, el)
         window = _window_for_word(ctx, wi)
         for mv in build.get("moves", []):
             apply_prim_to_element(ctx, mv, el, wd["start"], window)
@@ -1688,8 +1706,14 @@ def apply_section(ctx, section, resolver):
                 section_end = span[1] if section_end is None \
                     else max(section_end, span[1])
     elif tm is not None:
+        # A line claimed by a range section belongs to that section:
+        # a time-only section must not re-bind it (0.8.8, D1 — the
+        # intro 0-25s re-bound line 1, which verse-1a already owned,
+        # so "What's" was staged twice, once per section). Unclaimed
+        # lines overlapping the window are still in scope.
         lines = [ln["line"] for ln in ctx.lines
-                 if ln["start"] < tm["end"] and ln["end"] > tm["start"]]
+                 if ln["start"] < tm["end"] and ln["end"] > tm["start"]
+                 and ctx.section_of(ln["line"]) is None]
         section_end = tm["end"]
     else:
         lines = [ln["line"] for ln in ctx.lines]
@@ -1712,7 +1736,20 @@ def apply_section(ctx, section, resolver):
         apply_move(ctx, mv, words, lines, "line", scope_id)
     for d in section.get("directives", []):
         if d["kind"] == "create":
-            t0 = ctx.words[words[0]]["start"] if words else 0.0
+            if tm is not None:
+                # Time-only section: the section's start IS the spawn
+                # time (0.8.8, D2). The DSL has no time-based spawn
+                # parameter on create; the section time range is the
+                # anchor by design (v0.3). Before this, creates
+                # spawned at the first word's start — 0.0 for an
+                # empty time section — so the tail echoes all fired
+                # on the intro and expired before the tail they were
+                # written for.
+                t0 = tm["start"]
+            elif words:
+                t0 = ctx.words[words[0]]["start"]
+            else:
+                t0 = 0.0
             apply_create(ctx, d, words, lines, "line", t0, scope_id)
         elif d["kind"] == "build":
             apply_build(ctx, d, words, lines, section_end, scope_id)
