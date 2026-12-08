@@ -63,7 +63,41 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.6.0")
+app = FastAPI(title="kinesys service", version="0.7.0")
+
+# The playground (kinesys.casuconsulto.click) reads job data
+# cross-origin: the song payload, the audio, and the job status it
+# polls for the timeline. CORS is scoped to exactly those GETs —
+# the playground never POSTs to the service, so no cross-origin
+# write is opened. The audio element itself needs no CORS for
+# playback, but the fetch() calls do.
+import re as _re
+_CORS_PATHS = (_re.compile(r"^/jobs/[^/]+$"),
+               _re.compile(r"^/jobs/[^/]+/song$"),
+               _re.compile(r"^/jobs/[^/]+/audio$"))
+
+
+@app.middleware("http")
+async def _cors_playground_reads(request, call_next):
+    if (request.method in ("GET", "OPTIONS")
+            and any(p.match(request.url.path) for p in _CORS_PATHS)):
+        if request.method == "OPTIONS":
+            from fastapi.responses import Response as _Response
+            return _Response(
+                status_code=204,
+                headers={"Access-Control-Allow-Origin": "*",
+                         "Access-Control-Allow-Methods": "GET, OPTIONS",
+                         "Access-Control-Max-Age": "86400"})
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        return response
+    return await call_next(request)
+
+
+# Where "open in composer" goes: the playground playbook with this
+# job loaded (?job=<id> fetches the song payload from this service).
+COMPOSER_BASE = "https://kinesys.casuconsulto.click/playground"
+SERVICE_BASE = "https://api.casuconsulto.click:8001"
 
 # The 10 layer-0 prims (design doc layer 0): one entry each with the
 # attribute's meaning, unit, range, default, and DSL syntax. This is
@@ -171,7 +205,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.6.0",
+    return {"ok": True, "service": "kinesys", "version": "0.7.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -469,9 +503,172 @@ def _job_or_404(job_id):
     return st
 
 
+# ---- Upload status timeline (Dec 7, 2026) ----
+#
+# The upload page shows six plain-language stages, driven here from
+# the real job state — never invented. The mapping:
+#   1 uploading           the job exists, so the upload finished
+#   2 transcribing        the worker's transcribing stage; detail is
+#                         the source (groq / local / cache) + seconds.
+#                         Lyrics are already in hand at upload, so
+#                         this is timings-only — there is no stage
+#                         that waits on transcribing the lyrics.
+#   3 timings ready       transcribing finished: N words have times.
+#                         This is when the composer can open.
+#   4 refining timings    background WhisperX align: active while the
+#                         aligned cache row is missing, done when it
+#                         lands. It never holds up stage 5 — the
+#                         composer opens on standard timings.
+#   5 lining up lyrics    the worker's aligning stage (lyric lines
+#                         matched to the times).
+#   6 refined timings     done when the aligned row exists — the
+#                         composer then offers the swap.
+# A cache-hit job whose key is already aligned shows 4 and 6 done
+# the moment 3 is done. A failed job marks its stage failed.
+
+def _timeline(job_id, status):
+    stages = status.get("stages", {})
+    counts = status.get("counts", {})
+    failed = status.get("status") == "failed"
+
+    def worker_state(name):
+        """done / active / failed / pending for a worker stage, from
+        its started/finished markers. On failure the failed stage is
+        the one started but never finished — status['stage'] is just
+        'failed' by then, so the markers are the record."""
+        st = stages.get(name, {})
+        if "finished" in st:
+            return "done"
+        if failed and "started" in st:
+            return "failed"
+        if "started" in st:
+            return "active"
+        return "pending"
+
+    job = {}
+    try:
+        with open(os.path.join(JOBS_DIR, job_id, "job.json")) as f:
+            job = json.load(f)
+    except (OSError, ValueError):
+        pass
+    aligned = False
+    aligned_prov = None
+    audio_sha = job.get("audio_sha256")
+    if audio_sha:
+        try:
+            from transcription_cache import (default_db_path,
+                                             lookup_aligned,
+                                             prompt_sha256)
+            from transcribe_upload import clean_prompt
+            with open(os.path.join(JOBS_DIR, job_id, "input",
+                                   "lyrics.txt"), encoding="utf-8") as f:
+                prompt_sha = prompt_sha256(clean_prompt(f.read()))
+            text, aligned_prov = lookup_aligned(
+                default_db_path(), audio_sha, prompt_sha)
+            aligned = text is not None
+        except Exception:  # noqa: BLE001 — aligned unknown, stay pending
+            aligned = False
+
+    tr = stages.get("transcribing", {})
+    tr_done = "finished" in tr
+    al_done = "finished" in stages.get("aligning", {})
+
+    tr_detail = ""
+    if tr.get("source") == "cache":
+        tr_detail = "already transcribed — timings from the cache, instant"
+        if tr.get("aligned"):
+            tr_detail += ", refined timings in hand"
+    elif tr.get("source"):
+        tr_detail = (f"{tr['source']} · "
+                     f"{tr.get('seconds', '?')}s")
+    if tr_detail:
+        tr_detail += " — timings only, your lyrics are already in hand"
+
+    timeline = [
+        {"id": 1, "label": "uploading",
+         "detail": (f"{round(job.get('audio_bytes', 0) / 1024)} KB "
+                    "received") if job.get("audio_bytes") else "",
+         "state": "done"},
+        {"id": 2, "label": "transcribing",
+         "detail": tr_detail or "turning the audio into words",
+         "state": worker_state("transcribing")},
+        {"id": 3, "label": "timings ready",
+         "detail": (f"{counts.get('words', 0)} words timed"
+                    if tr_done else "every word gets a time"),
+         "state": "done" if tr_done else "pending"},
+        {"id": 4, "label": "refining timings",
+         "detail": ("refined timings in hand" if aligned else
+                    "tightening the times in the background — "
+                    "this never holds up the next step"),
+         "state": "done" if aligned else (
+             "active" if tr_done else "pending")},
+        {"id": 5, "label": "lining up your lyrics",
+         "detail": (f"{counts.get('lines', 0)} lines · "
+                    f"{counts.get('matched', 0)} matched"
+                    if al_done else
+                    "matching the times to your lyric sheet"),
+         "state": worker_state("aligning")},
+        {"id": 6, "label": "refined timings available",
+         "detail": (f"whisperx · "
+                    f"{(aligned_prov or {}).get('guarded_words', 0)} "
+                    "words held at their original time by the guard"
+                    if aligned else
+                    "the composer will offer the swap when they land"),
+         "state": "done" if aligned else "pending"},
+    ]
+    return {"stages": timeline,
+            "composer_url": f"{COMPOSER_BASE}?job={job_id}",
+            "composer_ready": tr_done,
+            "aligned": aligned}
+
+
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str):
-    return _job_or_404(job_id)
+    st = _job_or_404(job_id)
+    out = dict(st)
+    out["timeline"] = _timeline(job_id, st)
+    return out
+
+
+@app.get("/jobs/{job_id}/song")
+def get_song(job_id: str):
+    """The playground Song payload for a job: lines with per-word
+    timings (lyric-sheet text, whisper times), the audio URL, and
+    which timings it carries (original / aligned). 409 while the
+    timings or the alignment are not ready yet — the composer polls
+    until this is 200. Timings prefer the aligned cache blob when
+    one exists, so a job whose align landed after its own
+    transcribe stage still serves refined timings."""
+    _job_or_404(job_id)
+    from song_payload import build_song
+    job_dir = os.path.join(JOBS_DIR, job_id)
+    try:
+        song, _kind = build_song(job_id, job_dir, SERVICE_BASE)
+    except FileNotFoundError as exc:
+        raise HTTPException(409, str(exc))
+    return song
+
+
+@app.get("/jobs/{job_id}/audio")
+def get_job_audio(job_id: str):
+    """The job's uploaded audio, for the composer's <audio> element."""
+    _job_or_404(job_id)
+    try:
+        with open(os.path.join(JOBS_DIR, job_id, "job.json")) as f:
+            job_meta = json.load(f)
+    except (OSError, ValueError):
+        job_meta = {}
+    path = os.path.join(JOBS_DIR, job_id, "input",
+                        job_meta.get("audio_file", ""))
+    if not os.path.exists(path):
+        raise HTTPException(404, f"no audio for job {job_id}")
+    ext = os.path.splitext(path)[1].lower()
+    media = {".mp3": "audio/mpeg", ".wav": "audio/wav",
+             ".m4a": "audio/mp4", ".flac": "audio/flac",
+             ".ogg": "audio/ogg", ".aac": "audio/aac",
+             ".opus": "audio/opus"}.get(ext, "audio/mpeg")
+    return FileResponse(path, media_type=media,
+                        filename=f"{job_id}{ext}")
 
 
 def _job_file(job_id, filename):
