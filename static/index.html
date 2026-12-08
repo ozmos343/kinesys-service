@@ -29,6 +29,24 @@
   #status dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; font-size: 14px; color: #aaa; margin: 12px 0; }
   #status dt { color: #666; }
   #status a { color: #00ff66; }
+  /* the timeline: six plain-language stages, driven by the job's
+     real state (GET /jobs/{id} -> timeline.stages). */
+  #timeline { list-style: none; margin: 12px 0 0; padding: 0; }
+  #timeline li { display: flex; gap: 10px; padding: 7px 0; border-top: 1px solid #161616; font-size: 14px; }
+  #timeline li:first-child { border-top: 0; }
+  #timeline .mark { width: 18px; flex: none; text-align: center; font-weight: 700; }
+  #timeline li.done .mark { color: #00ff66; }
+  #timeline li.active .mark { color: #00e5d0; }
+  #timeline li.pending { color: #666; }
+  #timeline li.pending .mark { color: #444; }
+  #timeline li.failed .mark { color: #ff00c8; }
+  #timeline li.failed { color: #ff00c8; }
+  #timeline .lbl { font-weight: 600; }
+  #timeline .det { color: #888; font-size: 13px; }
+  #timeline li.pending .det { color: #555; }
+  #composer { margin-top: 18px; }
+  #composer a { display: inline-block; background: #00ff66; color: #050505; font-weight: 700; font-size: 15px; padding: 12px 18px; border-radius: 8px; text-decoration: none; }
+  #composer p { color: #888; font-size: 13px; margin: 8px 0 0; }
   .note { margin-top: 32px; font-size: 13px; color: #666; line-height: 1.5; }
 </style>
 </head>
@@ -75,12 +93,14 @@
 
   <div id="status">
     <h2>job <span id="jobid"></span> — <span class="stage" id="stage"></span></h2>
+    <ul id="timeline"></ul>
+    <div id="composer" style="display:none"></div>
     <dl id="facts"></dl>
     <p id="err" class="err"></p>
     <p id="links"></p>
   </div>
 
-  <p class="note">slice 1: one job at a time on the box, so a render takes a few minutes (whisper timings + 24fps frames). the video renders with the default fly-in/scale strategy — if you attach a .play/.strat it gets compiled and stored, and rendering from it comes in the next slice. no account needed yet.</p>
+  <p class="note">slice 1: one job at a time on the box, so a render takes a few minutes (whisper timings + 24fps frames). the video renders with the default fly-in/scale strategy unless you attach a .play/.strat — then it renders from your playbook. timings are cached by audio, so a re-upload is instant, and the timings get refined in the background (whisperx) — the composer offers the refined timings when they land. no account needed yet.</p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -114,11 +134,36 @@ wireDrop('drop-play', 'play', 'play');
 wireDrop('drop-strat', 'strat', 'strat');
 
 let pollTimer = null;
+const MARKS = { done: '✓', active: '●', pending: '○', failed: '✕' };
+function renderTimeline(tl) {
+  if (!tl || !tl.stages) return;
+  $('timeline').innerHTML = tl.stages.map(s =>
+    '<li class="' + s.state + '"><span class="mark">' + (MARKS[s.state] || '?') + '</span>' +
+    '<span><span class="lbl">' + s.label + '</span>' +
+    (s.detail ? ' <span class="det">— ' + s.detail + '</span>' : '') +
+    '</span></li>').join('');
+  // Stage 3 (timings ready) is when the composer can open: the
+  // button appears as soon as the timings are in hand, and the
+  // composer loads the song from this job — refining (stage 4) and
+  // lining up the lyrics (stage 5) happen while you're already in
+  // there, and the refined timings (stage 6) arrive as a swap offer
+  // inside the composer.
+  const comp = $('composer');
+  if (tl.composer_ready && tl.composer_url) {
+    comp.style.display = 'block';
+    comp.innerHTML = '<a href="' + tl.composer_url + '">open in the playbook composer</a>' +
+      '<p>timings are ready — you can start composing now. the refined timings will be offered as a swap inside the composer when they land.</p>';
+  } else {
+    comp.style.display = 'none';
+    comp.innerHTML = '';
+  }
+}
 async function poll(id) {
   const r = await fetch('/jobs/' + id);
   const j = await r.json();
   $('jobid').textContent = id;
   $('stage').textContent = j.status + (j.stage && j.stage !== j.status ? ' — ' + j.stage : '');
+  renderTimeline(j.timeline);
   const facts = [];
   if (j.counts) {
     if (j.counts.words) facts.push(['words timed', j.counts.words]);
@@ -147,14 +192,26 @@ $('form').addEventListener('submit', async e => {
   if (t) fd.append('title', t);
   $('submit').disabled = true;
   $('submit').textContent = 'uploading…';
+  // Show the timeline at once: stage 1 (uploading) is active while
+  // the POST is in flight, the rest pending until the job exists.
+  $('status').style.display = 'block';
+  $('jobid').textContent = '…';
+  $('stage').textContent = 'uploading';
+  renderTimeline({ stages: [
+    { id: 1, label: 'uploading', detail: 'sending your audio + lyrics up', state: 'active' },
+    { id: 2, label: 'transcribing', detail: '', state: 'pending' },
+    { id: 3, label: 'timings ready', detail: '', state: 'pending' },
+    { id: 4, label: 'refining timings', detail: '', state: 'pending' },
+    { id: 5, label: 'lining up your lyrics', detail: '', state: 'pending' },
+    { id: 6, label: 'refined timings available', detail: '', state: 'pending' },
+  ], composer_ready: false });
   try {
     const r = await fetch('/jobs', { method: 'POST', body: fd });
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || ('upload failed: ' + r.status));
-    $('status').style.display = 'block';
     $('submit').textContent = 'render my video';
     poll(j.job_id);
-    pollTimer = setInterval(() => poll(j.job_id), 5000);
+    pollTimer = setInterval(() => poll(j.job_id), 3000);
   } catch (err) {
     $('status').style.display = 'block';
     $('stage').textContent = 'upload failed';
