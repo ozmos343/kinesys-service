@@ -104,6 +104,16 @@ def build_song(job_id, job_dir, service_base):
             "s": round(w["start"], 3),
             "e": round(w["end"], 3),
         } for w in by_line.get(ev["line"], [])]
+        # build_display_words' monotonicity pass can cascade a word's
+        # times past its line's end (0.05s per trailing word — a 30s
+        # clip carrying a 75-line sheet showed 65 words up to 0.25s
+        # past). The composer treats the line span as the truth, so
+        # clamp each word into its line here. This is payload
+        # normalization only; the shared renderer logic is untouched.
+        # Clamping is monotone, so word order is preserved.
+        for w in line_words:
+            w["s"] = min(max(w["s"], start), end - 0.05)
+            w["e"] = max(w["s"] + 0.05, min(w["e"], end))
         lines.append({
             "start": round(start, 3),
             "end": round(end, 3),
