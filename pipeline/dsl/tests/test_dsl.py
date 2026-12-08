@@ -639,13 +639,13 @@ class TestBuildDirective(unittest.TestCase):
         plan = self._playbook(
             '  group hook = lines 23..30\n'
             '  section hook, lines 23..30 {\n'
-            '    build group[hook] as arc, persist song {\n'
+            '    build group[hook] as grid, persist song {\n'
             '      scale: 0.5 -> 1.0, 0.25s fixed, ease-out-back\n'
             '    }\n'
             '  }\n'
         )
         build = plan["sections"][0]["directives"][0]
-        self.assertEqual(build["shape"], "arc")
+        self.assertEqual(build["shape"], "grid")
         self.assertEqual(build["persist"], "song")
         self.assertEqual(build["target"], {"kind": "group", "name": "hook"})
         self.assertEqual(len(build["moves"]), 1)
@@ -677,6 +677,20 @@ class TestBuildDirective(unittest.TestCase):
         self.assertEqual(build["persist"], "section")
         self.assertEqual(build["target"], {"lines": [61, 64]})
         self.assertEqual(len(build["moves"]), 1)
+
+    def test_build_arc_shape_rejected(self):
+        # arc was removed from the grammar in 0.8.2: it needs real
+        # curve geometry the spec never defined, and the renderer
+        # rejected it mid-render. it must now fail at compile time,
+        # naming the supported shapes.
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  section hook, lines 23..30 {\n'
+                '    build lines 23..30 as arc, persist song\n'
+                '  }\n'
+            )
+        self.assertIn("unknown build shape 'arc'", str(ctx.exception))
+        self.assertIn("column, grid, row, square", str(ctx.exception))
 
     def test_build_unknown_shape_is_an_error(self):
         with self.assertRaises(DSLError) as ctx:

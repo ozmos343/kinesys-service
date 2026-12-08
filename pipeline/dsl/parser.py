@@ -49,7 +49,7 @@ UNIT_KINDS = {"text", "svg", "formula"}
 # wordy aliases for attribute names, so the spec's own examples
 # compile: `rotate: ...` means the rotation prim.
 ALIASES = {"rotate": "rotation"}
-BUILD_SHAPES = {"square", "grid", "arc", "row", "column"}
+BUILD_SHAPES = {"square", "grid", "row", "column"}
 BUILD_PERSISTS = {"section", "song", "phrase"}
 # units a condition on an attribute may be written in (None = bare number)
 _CONDITION_UNITS = {

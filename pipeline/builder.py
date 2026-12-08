@@ -134,7 +134,7 @@ RULES:
   the emission window (default 0.3s fixed), lifetime how long the spawned unit
   exists (default 1.0s). The prims in the block act on the spawned unit.
 - build — a directive: `build lines 5..22 as square, persist section { scale:
-  0.5 -> 1.0, 0.25s fixed, ease-out-back }`. Shapes: square | grid | arc | row |
+  0.5 -> 1.0, 0.25s fixed, ease-out-back }`. Shapes: square | grid | row |
   column. Persist: section | song | phrase.
 - Named prims: `prim "drop" = rotation: pivot (50%, -120%), -38deg -> 0deg, 0.35s
   fixed, ease-out-back`, then `when "drop" lands then ...`.

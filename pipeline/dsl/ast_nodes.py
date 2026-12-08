@@ -75,7 +75,7 @@ class Build:
     # v0.2: a build directive -- a group of units built into a geometric
     # structure. target is a lyric-range dict or a Target (group, ...).
     target: object
-    shape: str = "square"         # square | grid | arc | row | column
+    shape: str = "square"         # square | grid | row | column
     persist: str = "section"      # section | song | phrase
     moves: list = field(default_factory=list)   # prims on each brick as it lands
     line: int = 0
