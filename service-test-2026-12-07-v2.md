@@ -242,3 +242,97 @@ stretch (`stretch 1/2`) still validates. Health 0.8.6, queue 0;
 gigglebitch root 200. Playground: `ff1b34f` in
 `~/workspace/vercel-apps/kinesys/` (live bundle carries the lock +
 merge copy).
+
+## render timing — per-phase breakdown inside the renderers (0.8.7, Dec 8, 2026)
+
+Oz asked, after reading the timing picture: every time a render
+hits a new step, show how long the render takes from within the
+renderer itself, and what takes the longest. Both renderers now
+report a breakdown, and the job status carries it as
+`stages.rendering.breakdown` (the render stage keeps its old shape
+— started / finished / seconds — and gains the sub-breakdown; the
+six-stage timeline is untouched).
+
+Shared helper `pipeline/render_timing.py` (`RenderClock`), used by
+`render_service.py` (default driver) and `render_plan.py` (v2-plan
+renderer). Phases, each `time.perf_counter` only: `load` (input
+JSON), `staging` (element build + slot layout + prim expansion;
+render_plan splits it into `display_words` / `apply_plan` /
+`fallback` / `finalize`), `frame_loop` (with sub-counters `key` =
+`state_key()` per frame, `frame` = `renderer.frame()` + `tobytes()`,
+`pipe` = blocked writing to ffmpeg's stdin), `ffmpeg_drain`
+(stdin close -> ffmpeg exit: encode drain + mux + faststart).
+Derived buckets: `cpu_render` = key + frame, `ffmpeg` = pipe +
+drain. `slowest_phase` is picked among load / staging /
+frame_loop_cpu / ffmpeg, so the answer names the real bottleneck
+(frame loop vs ffmpeg), not just the biggest wall-clock phase.
+Frame stats: mean / p95 / max of per-rendered-frame `frame()`
+time, plus the 10 slowest frames with video timestamps (so a slow
+frame maps to a time in the song, and from there to the section).
+Per-section totals are NOT tracked: attributing frame time to
+sections would cost a per-frame walk the render does not already
+do, and the slowest-frame list answers the same question.
+Progress inside the loop stays every 1200 frames (50s of video),
+now with frames/s + ETA. Cost is a handful of `perf_counter()`
+calls per frame plus one float append per rendered frame — the
+render is not slower for being measured.
+
+Surfacing: the renderer writes `render-timing.json` next to
+`video.mp4` and prints a human summary to stdout (the job's
+`log.txt`); the worker merges the JSON into the status as
+`stages.rendering.breakdown` (plus `stage_seconds`, the worker's
+own wall time for the render step — the renderer's `total_s` is
+slightly under it by interpreter startup, ~0.1–0.2s). A missing
+sidecar never fails a job. `GET /jobs/{id}` returns the whole
+status, so the upload timeline / any status poll sees the
+breakdown; the render-timings log picks it up per job.
+
+Verified locally before deploy: both renderers produce
+byte-identical video to 0.8.6 on the same 15s dj-guest window
+(render_plan `a53c8a4c…`, render_service `4e7474b9…`; the original
+render_plan run twice also hashes identically, so the check is
+meaningful). DSL suites 85/85 in both copies (service
+`pipeline/dsl`, lyric-video `dsl`); 4/4 new `RenderClock` unit
+tests (`pipeline/test_render_timing.py`).
+
+Deploy: the dj - stupid people render finished 13:49:07 CST
+(job `a40b48e4abf8`, 88.1s) before any deploy step — queue was 0
+and no job non-terminal at the 14:01 CST pre-deploy check, so the
+restart killed nothing. Deployed 14:03:35 CST via `./deploy.sh`;
+health 0.8.7, queue 0, upload page 200. Builder still answers
+(smoke turn: valid, `meta/muse-ember-1.1:free`, `replace`);
+`/prims` 10, `/strategies` 8, `/dsl/validate` valid. Gigglebitch
+root 200 (localhost:8000, untouched — its uvicorn predates the
+deploy). Timeline six stages + `?job=` loading intact in both
+verification jobs' statuses.
+
+Live verification, two 30s dj-guest clip jobs (clip 10–40s, full
+75-line lyric sheet; job 1 groq transcribe 2.2s, job 2 cache-hit
+0s from job 1 — same audio + lyrics):
+
+- job `6cc5d52c24d6` (render_plan, dj-guest-proof.play, 13
+  sections): render 15.3s for 721 frames (585 rendered / 136
+  reused, 52.5 fps loop). Breakdown: load 0.01s, staging 1.37s
+  (apply_plan 1.36s, display_words 0.00s, fallback 0.00s,
+  finalize 0.00s), frame_loop 13.36s (key 2.19s, frame 6.08s,
+  pipe 5.05s), ffmpeg_drain 0.37s, total 15.10s. Slowest phase:
+  **frame_loop_cpu 8.27s** (cpu_render 8.27s vs ffmpeg 5.42s).
+  Frame stats: mean 10.4ms, p95 19.5ms, max 30.5ms @ t=4.12s
+  (frame 99). Note the letter-heavy proof play defeats
+  memoization: `state_key` alone costs 2.19s across the loop.
+- job `397f818bb327` (render_service, default driver): render
+  13.6s for 721 frames (271 rendered / 450 reused, 53.7 fps
+  loop). Breakdown: load 0.00s, staging 0.07s, frame_loop 13.01s
+  (key 0.06s, frame 3.61s, pipe 9.33s), ffmpeg_drain 0.41s,
+  total 13.49s. Slowest phase: **ffmpeg 9.74s** (cpu_render
+  3.67s vs ffmpeg 9.74s). Frame stats: mean 13.3ms, p95 26.7ms,
+  max 41.9ms @ t=7.08s (frame 170).
+
+The two jobs answer oz's question from opposite sides: the plan
+path is renderer-CPU-bound (per-letter tweens change state every
+frame, so memoization rarely reuses and `state_key` walks 1,586
+elements a frame), while the default driver is ffmpeg-bound
+(heavy reuse — 450 of 721 frames — so the loop mostly waits on
+the encoder). Both jobs' clips cover only ~4 sung lines (the rest
+of the 75-line sheet interpolates) — expected for a 30s clip, and
+irrelevant to the timing question. Commit `099d69d`.
