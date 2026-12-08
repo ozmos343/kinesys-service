@@ -25,10 +25,20 @@ Endpoints:
                              always 200 {valid, layers, errors,
                              warnings, normalized}
   POST /builder/chat        — conversational builder turn: {job_id?
-                             or song?, messages} -> {reply, draft_dsl,
-                             valid, errors, warnings, model, attempts,
-                             normalized, tools_used}. Draft-only: the
+                             or song?, messages, playbook?} -> {reply,
+                             draft_dsl, valid, errors, warnings, model,
+                             attempts, normalized, tools_used, apply_mode,
+                             apply_mode_source}. Draft-only: the
                              endpoint never renders or submits a job.
+                             playbook is the user's current sections
+                             (initial context, 1-based ranges +
+                             strategies); apply_mode is the model's own
+                             replace/merge decision via the
+                             set_apply_mode tool ("tool"), the fallback
+                             ("default": merge over an existing playbook,
+                             replace over an empty one), or "ask" when
+                             the model asked a clarifying question
+                             instead of drafting (no draft that turn).
   GET  /prims               — the 10 layer-0 prims with attributes,
                              defaults, ranges, units, DSL syntax
   GET  /strategies          — the system library, compiled live from
@@ -68,7 +78,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.8.5")
+app = FastAPI(title="kinesys service", version="0.8.6")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
@@ -232,7 +242,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.8.5",
+    return {"ok": True, "service": "kinesys", "version": "0.8.6",
             "queue": worker._job_queue.qsize()}
 
 
@@ -839,7 +849,8 @@ def get_strategies():
     return {"strategies": out}
 
 
-# ---- Conversational builder (Dec 7, 2026) ----
+# ---- Conversational builder (Dec 7, 2026; apply mode + playbook
+# context Dec 8, 2026, 0.8.6) ----
 #
 # POST /builder/chat — the playground's chat panel. Stateless: the
 # client sends the history each time. Draft-only: the endpoint
@@ -847,6 +858,12 @@ def get_strategies():
 # anything. The model is negotiated from the harness each turn
 # (never hardcoded); the harness is reached through the ssh tunnel
 # at HARNESS_URL (default http://127.0.0.1:18085 on the box).
+# The client sends its current playbook sections as initial context
+# (playbook: [{start_line, end_line, strategy}], 1-based) so the
+# draft composes with what's there. The model decides replace vs
+# merge itself, from the conversation, via the set_apply_mode tool,
+# and the response carries apply_mode + apply_mode_source; "ask"
+# means it asked a clarifying question instead of drafting.
 # See pipeline/builder.py for the turn logic (ported from the
 # gigglebitch preset builder).
 
@@ -872,10 +889,22 @@ class BuilderMessage(BaseModel):
     content: str
 
 
+class BuilderPlaybookSection(BaseModel):
+    """one section of the user's current playbook, as the playground
+    has it: 1-based line range + the strategy already assigned.
+    initial context for the turn — the playbook is locked while a
+    builder session runs, so it can't change mid-session and there
+    is nothing to re-fetch."""
+    strategy: str = ""
+    start_line: int
+    end_line: int
+
+
 class BuilderChatBody(BaseModel):
     job_id: Optional[str] = None
     song: Optional[BuilderSong] = None
     messages: list[BuilderMessage]
+    playbook: Optional[list[BuilderPlaybookSection]] = None
 
 
 @app.post("/builder/chat")
@@ -885,7 +914,9 @@ async def builder_chat(body: BuilderChatBody):
     400 on bad input, 409 when a job's song payload isn't ready,
     503 when the harness has no model to offer. A turn that tries
     models but gets no valid draft is a 200 with valid=False — that
-    is a result, not a transport failure."""
+    is a result, not a transport failure. Same for an "ask" turn
+    (apply_mode "ask", no draft): the model asked a clarifying
+    question instead of drafting, which is also a result."""
     from builder import (MAX_HISTORY_MESSAGES, MAX_LINES,
                          MAX_MESSAGE_CHARS, pace_lines,
                          run_builder_turn)
@@ -936,10 +967,15 @@ async def builder_chat(body: BuilderChatBody):
 
     from dsl import list_system_strategies
     strategies = list_system_strategies()
+    current_playbook = (
+        [s.model_dump() for s in body.playbook]
+        if body.playbook else None
+    )
     try:
         result = await asyncio.to_thread(
             run_builder_turn, title, song_id, pace, history,
-            _validate_dsl, PRIMS, strategies, sections)
+            _validate_dsl, PRIMS, strategies, sections,
+            current_playbook=current_playbook)
     except ValueError as exc:
         raise HTTPException(503, str(exc))
     return result

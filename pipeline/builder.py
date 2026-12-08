@@ -21,6 +21,9 @@ pattern ported from the gigglebitch preset builder
   dsl_help looks up one prim or strategy, validate_dsl checks a
   draft against the real compiler mid-turn, and list_strategies /
   get_strategy fetch the system library as worked examples.
+  set_apply_mode records the model's replace-vs-merge decision (or
+  "ask" when it's genuinely ambiguous) — the tool call is how the
+  decision gets recorded and executed, never the prose.
 - the model's knowledge is the condensed DSL guide below plus the
   live prims/strategies lists — no training, no fine-tuning.
 
@@ -30,7 +33,12 @@ NOT raw word timestamps; the DSL stretches to the sung duration,
 so absolute times are not elementary), and the song id for the
 playbook header. each turn returns the FULL updated playbook, never
 just the changed section — the client keeps the history, the server
-stays stateless.
+stays stateless. (0.8.6) the client's current playbook rides along
+too, as initial context — section ranges and strategies already
+assigned, so the draft can compose with what's there instead of
+blindly overwriting it. initial context, not a re-fetch tool: the
+playbook is locked while a builder session runs, so it can't change
+mid-session and a tool would buy nothing.
 """
 
 import json
@@ -150,10 +158,36 @@ RULES:
 - Keep it to the sections the user asked about; leave the rest of the song
   unassigned rather than filling it with guesses. A short playbook that does
   what was asked beats a long one that invents treatments.
+
+APPLY MODE — the user's current playbook is in CURRENT PLAYBOOK below
+(their sections, line ranges, strategies already assigned). Before you
+finish drafting, decide from the conversation whether applying your draft
+should REPLACE the whole playbook or MERGE into it, and record the decision
+with the set_apply_mode tool — the tool call is how the decision is
+recorded and executed, never the prose:
+- replace: the draft IS the whole playbook. Use it when the user asked for
+  a fresh playbook, a rebuild, or a draft for an empty playbook. Draft the
+  COMPLETE playbook — anything you leave out is gone when it applies.
+- merge: the draft adds to what's there. Use it when the user asked to add,
+  change, or rework one part ("add a build to the last line", "slam the
+  chorus") while the rest stays. Draft ONLY the sections you are adding or
+  changing — each draft section replaces the section it overlaps, and the
+  untouched sections stay exactly as they are.
+- ask: genuinely ambiguous — e.g. "make it dreamy" over a full playbook
+  could mean rebuild it dreamy or layer dreamy onto it, and you can't tell
+  which from what's been said. Call set_apply_mode with mode "ask" and ask
+  the question in your reply INSTEAD of drafting. Don't draft and ask at
+  the same time.
+Call set_apply_mode exactly once per turn, before you finish. If the user
+answers your question in a later turn, record their answer with
+set_apply_mode and draft then.
+- In replace mode, every turn returns the complete playbook, never just the
+  changed section. In merge mode, return only the sections you are adding
+  or changing. If you asked a clarifying question instead, reply with the
+  question and no code block.
 - Reply with a 1-2 sentence plain-language summary of what the playbook does,
   then the FULL updated playbook in one fenced ```dsl code block, and nothing
-  else after the block. Every turn returns the complete playbook, never just
-  the changed section.
+  else after the block.
 """
 
 TOOLS_HINT = (
@@ -162,8 +196,11 @@ TOOLS_HINT = (
     "moves; validate_dsl(dsl) checks a draft with the real compiler before "
     "you answer; list_strategies() lists the system strategies; "
     "get_strategy(name) fetches one system strategy's DSL text as a worked "
-    "example. Call a tool, read the result, then reply with your summary and "
-    "the full playbook in one code block."
+    "example; set_apply_mode(mode, reason) records whether this draft "
+    "replaces the whole playbook or merges into it (or \"ask\" when you "
+    "can't tell and ask in your reply instead of drafting). Call a tool, "
+    "read the result, then reply with your summary and the full playbook "
+    "in one code block."
 )
 
 BUILDER_TOOLS = [
@@ -192,6 +229,17 @@ BUILDER_TOOLS = [
                        "properties": {"name": {"type": "string",
                                               "description": "strategy name, e.g. line fade"}},
                        "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "set_apply_mode",
+        "description": "Record how this draft applies to the user's current playbook: \"replace\" (the draft is the whole playbook), \"merge\" (the draft's sections replace only the sections they overlap; the rest stays), or \"ask\" (genuinely ambiguous — ask the user in your reply instead of drafting). Decide from what the user said in the conversation, and call this once per turn before you finish.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "mode": {"type": "string",
+                                    "enum": ["replace", "merge", "ask"],
+                                    "description": "replace, merge, or ask"},
+                           "reason": {"type": "string",
+                                      "description": "one sentence: what in the conversation made this the mode (e.g. 'user said add a build to the last line, keeping the rest')"}},
+                       "required": ["mode"]}}},
 ]
 
 
@@ -452,8 +500,45 @@ def tool_get_strategy(name: str) -> str:
     return f"strategy {(name or '').strip().lower()}:\n{source}"
 
 
+# ---------- apply mode (0.8.6) ----------
+# The model decides replace-vs-merge itself, from the conversation,
+# and records the decision with the set_apply_mode tool. mode_state
+# is a per-turn dict threaded through the tool loop: {"mode": ...,
+# "reason": ...}. Last call wins. "ask" means the model asked the
+# user a clarifying question instead of drafting — the turn returns
+# the question with no draft.
+
+APPLY_MODES = ("replace", "merge", "ask")
+
+
+def tool_set_apply_mode(mode: str, reason: str,
+                        mode_state: dict | None) -> str:
+    m = (mode or "").strip().lower()
+    if m not in APPLY_MODES:
+        return (f"unknown apply mode {mode!r} — use \"replace\", "
+                "\"merge\", or \"ask\".")
+    if mode_state is not None:
+        mode_state["mode"] = m
+        mode_state["reason"] = (reason or "").strip()
+    if m == "ask":
+        return ("recorded: ask — now ask the user the clarifying "
+                "question in your reply, and do not draft a playbook "
+                "this turn.")
+    return (f"recorded: apply mode {m}"
+            + (f" ({(reason or '').strip()})" if reason else "")
+            + ". Draft accordingly and reply with your summary and "
+            "the playbook in one ```dsl block.")
+
+
+def default_apply_mode(current_playbook) -> str:
+    """fallback when the model never called set_apply_mode: a draft
+    over an existing playbook merges (non-destructive — the user has
+    something to lose), a draft over an empty playbook replaces."""
+    return "merge" if current_playbook else "replace"
+
+
 def execute_tool(name: str, args: dict | None, validate, prims,
-                 strategies) -> str:
+                 strategies, mode_state: dict | None = None) -> str:
     """run one model tool call locally. never raises: a bad call or a
     failing lookup comes back as an error result the model can read,
     and the turn carries on."""
@@ -470,8 +555,13 @@ def execute_tool(name: str, args: dict | None, validate, prims,
             return tool_list_strategies(strategies)
         if name == "get_strategy":
             return tool_get_strategy(str(args.get("name", "")))
+        if name == "set_apply_mode":
+            return tool_set_apply_mode(str(args.get("mode", "")),
+                                       str(args.get("reason", "")),
+                                       mode_state)
         return (f"unknown tool {name!r} — available: dsl_help, "
-                "validate_dsl, list_strategies, get_strategy.")
+                "validate_dsl, list_strategies, get_strategy, "
+                "set_apply_mode.")
     except Exception as e:  # noqa: BLE001 — the model reads the error
         return f"tool {name} failed: {e}"
 
@@ -499,8 +589,29 @@ def extract_summary(text: str) -> str:
 
 # ---------- song context ----------
 
+def playbook_context_text(current_playbook: list[dict] | None) -> str:
+    """the user's current playbook, as the model sees it: one row
+    per section, 1-based line ranges with the strategy already
+    assigned. empty means the playbook has no sections yet."""
+    if not current_playbook:
+        return ("CURRENT PLAYBOOK: empty — no sections yet. A draft "
+                "over an empty playbook replaces nothing; it becomes "
+                "the playbook.")
+    rows = ["CURRENT PLAYBOOK — the sections the user already has "
+            "(1-based line ranges, strategy per section):"]
+    for sec in current_playbook:
+        strategy = sec.get("strategy") or sec.get("name") or "?"
+        rows.append(
+            f"- lines {sec.get('start_line')}..{sec.get('end_line')}: "
+            f"{strategy}")
+    rows.append("A merge draft's sections replace the sections they "
+              "overlap; the rest of this list stays exactly as it is.")
+    return "\n".join(rows)
+
+
 def song_context_text(title: str, song_id: str, lines: list[dict],
-                      sections: list[str] | None = None) -> str:
+                      sections: list[str] | None = None,
+                      current_playbook: list[dict] | None = None) -> str:
     """the song, as the model sees it: title, id, and one line per
     lyric line with its pace. lines are 1-based here, matching the
     DSL's `lines a..b` ranges. each line carries start/end/duration,
@@ -516,6 +627,8 @@ def song_context_text(title: str, song_id: str, lines: list[dict],
     if sections:
         out.append("")
         out.append("SECTIONS the user already named: " + ", ".join(sections))
+    out.append("")
+    out.append(playbook_context_text(current_playbook))
     return "\n".join(out)
 
 
@@ -552,8 +665,28 @@ class _ToolsRejected(Exception):
     """the harness refused the tools param — fall back to plain calls."""
 
 
+def _decided_mode(mode_state: dict,
+                  current_playbook) -> tuple[str, str]:
+    """(apply_mode, source) for a draft turn: the model's tool call
+    wins when it recorded replace/merge; "ask" never reaches here
+    (an ask turn returns before drafting); otherwise the fallback —
+    merge over an existing playbook, replace over an empty one."""
+    recorded = (mode_state or {}).get("mode")
+    if recorded in ("replace", "merge"):
+        return recorded, "tool"
+    return default_apply_mode(current_playbook), "default"
+
+
+def _has_dsl_block(text: str) -> bool:
+    """whether the reply carries a fenced DSL block at all — an ask
+    turn asks a question instead of drafting, so it has none."""
+    return bool(re.search(r"```(?:dsl)?\s*\n?.*?```", text or "",
+                          re.DOTALL | re.IGNORECASE))
+
+
 def _tool_loop(model: str, messages: list[dict], validate, prims,
-               strategies, tools_used: list) -> tuple[str, bool]:
+               strategies, tools_used: list,
+               mode_state: dict | None = None) -> tuple[str, bool]:
     """up to MAX_TOOL_ROUNDS tool rounds, then the model's DSL reply.
     returns (reply text, tools still ok). raises _ToolsRejected when
     the harness refuses the tools param outright (400)."""
@@ -582,7 +715,7 @@ def _tool_loop(model: str, messages: list[dict], validate, prims,
                           "not valid JSON.")
             else:
                 result = execute_tool(fn.get("name", ""), args, validate,
-                                      prims, strategies)
+                                      prims, strategies, mode_state)
             tools_used.append(fn.get("name", ""))
             msgs.append({"role": "tool", "tool_call_id": call_id,
                          "content": result})
@@ -592,7 +725,8 @@ def _tool_loop(model: str, messages: list[dict], validate, prims,
 
 
 def _model_dsl_reply(model: str, messages: list[dict], validate, prims,
-                     strategies, tools_ok: bool = True) -> tuple[str, list, bool]:
+                     strategies, tools_ok: bool = True,
+                     mode_state: dict | None = None) -> tuple[str, list, bool]:
     """one model attempt: a short tool loop, then the reply text.
     returns (reply, tools_used, tools_ok). a model that never calls a
     tool costs exactly one call. when the harness rejects the tools
@@ -604,7 +738,7 @@ def _model_dsl_reply(model: str, messages: list[dict], validate, prims,
                           content=messages[0]["content"] + TOOLS_HINT)] + list(messages[1:])
         try:
             reply, _ = _tool_loop(model, tool_msgs, validate, prims,
-                                  strategies, tools_used)
+                                  strategies, tools_used, mode_state)
             return reply, tools_used, True
         except _ToolsRejected:
             tools_ok = False
@@ -625,15 +759,26 @@ def _check_draft(dsl_text: str, validate) -> tuple[dict, list[str]]:
 def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
                      messages: list[dict], validate, prims, strategies,
                      sections: list[str] | None = None,
-                     models: list[str] | None = None) -> dict:
+                     models: list[str] | None = None,
+                     current_playbook: list[dict] | None = None) -> dict:
     """run one builder turn. validate is _validate_dsl-style:
     validate(dsl_text) -> {valid, layers, errors, warnings,
     normalized}. messages is the client-sent history (last turns,
     user/assistant roles only) plus the new user message last.
-    returns {reply, draft_dsl, valid, errors, warnings, model,
-    attempts, normalized, tools_used}. raises ValueError when no
-    model is available at all; returns valid=False (never raises)
-    when models tried but none produced a valid draft."""
+    current_playbook is the user's sections as they stand
+    ([{start_line, end_line, strategy}], 1-based) — initial context
+    only; the playbook is locked during a session so it can't change
+    mid-turn. returns {reply, draft_dsl, valid, errors, warnings,
+    model, attempts, normalized, tools_used, apply_mode,
+    apply_mode_source}. apply_mode is the model's own decision via
+    the set_apply_mode tool ("tool"), or the fallback when it never
+    called the tool ("default": merge over an existing playbook,
+    replace over an empty one). an "ask" turn — the model asked a
+    clarifying question instead of drafting — returns apply_mode
+    "ask", draft_dsl "", and valid False (no draft this turn, not a
+    failure). raises ValueError when no model is available at all;
+    returns valid=False (never raises) when models tried but none
+    produced a valid draft."""
     if models is None:
         free = pick_free_models()
         by_cost = pick_models_by_cost()
@@ -646,7 +791,8 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
             "try again in a bit")
 
     registry_text = registry_prompt_text(prims, strategies)
-    context = song_context_text(song_title, song_id, lines, sections)
+    context = song_context_text(song_title, song_id, lines, sections,
+                                current_playbook)
     system_msg = {"role": "system",
                   "content": registry_text + "\n\n" + context}
     # The history the client sent, trimmed to the last turns; the
@@ -660,13 +806,34 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
     attempts = 0
     last_error = ""
     tools_ok = True
+    mode_state: dict = {}
     for model in models:
         try:
             reply, tools_used, tools_ok = _model_dsl_reply(
-                model, full, validate, prims, strategies, tools_ok)
+                model, full, validate, prims, strategies, tools_ok,
+                mode_state)
         except Exception as e:  # noqa: BLE001 — model down, next one
             last_error = f"{model}: {e}"
             continue
+        # the model asked a clarifying question instead of drafting:
+        # return the question as the reply, no draft, no repair loop.
+        # an ask is a deliberate turn, not a failed draft — it ends
+        # here even if other models are queued.
+        if mode_state.get("mode") == "ask" and not _has_dsl_block(reply):
+            return {
+                "reply": extract_summary(reply) or reply.strip() or
+                         "do you want that to replace the whole playbook, or merge into what you already have?",
+                "draft_dsl": "",
+                "valid": False,
+                "errors": [],
+                "warnings": [],
+                "model": model,
+                "attempts": attempts,
+                "normalized": None,
+                "tools_used": tools_used,
+                "apply_mode": "ask",
+                "apply_mode_source": "tool",
+            }
         dsl_text = extract_dsl(reply)
         if not dsl_text.strip():
             last_error = f"{model}: no DSL in reply"
@@ -674,6 +841,7 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
         attempts += 1
         result, use_errors = _check_draft(dsl_text, validate)
         if result.get("valid") and not use_errors:
+            mode, source = _decided_mode(mode_state, current_playbook)
             return {
                 "reply": extract_summary(reply) or
                          "here's a draft playbook for the song.",
@@ -685,6 +853,8 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
                 "attempts": attempts,
                 "normalized": result.get("normalized"),
                 "tools_used": tools_used,
+                "apply_mode": mode,
+                "apply_mode_source": source,
             }
         # one repair attempt with the same model, showing it the error
         all_errors = list(result.get("errors", [])) + list(use_errors)
@@ -708,6 +878,8 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
                 attempts += 1
                 result2, use_errors2 = _check_draft(dsl_text2, validate)
                 if result2.get("valid") and not use_errors2:
+                    mode, source = _decided_mode(mode_state,
+                                                 current_playbook)
                     return {
                         "reply": extract_summary(reply2) or
                                  "here's a draft playbook for the song.",
@@ -719,6 +891,8 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
                         "attempts": attempts,
                         "normalized": result2.get("normalized"),
                         "tools_used": tools_used,
+                        "apply_mode": mode,
+                        "apply_mode_source": source,
                     }
                 all_errors2 = list(result2.get("errors", [])) + list(use_errors2)
                 last_error = (f"{model}: repair failed: "
@@ -738,4 +912,6 @@ def run_builder_turn(song_title: str, song_id: str, lines: list[dict],
         "attempts": attempts,
         "normalized": None,
         "tools_used": [],
+        "apply_mode": "",
+        "apply_mode_source": "",
     }
