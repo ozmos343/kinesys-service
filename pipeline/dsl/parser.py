@@ -49,7 +49,7 @@ UNIT_KINDS = {"text", "svg", "formula"}
 # wordy aliases for attribute names, so the spec's own examples
 # compile: `rotate: ...` means the rotation prim.
 ALIASES = {"rotate": "rotation"}
-BUILD_SHAPES = {"square", "grid", "row", "column"}
+BUILD_SHAPES = {"square", "grid", "arc", "row", "column"}
 BUILD_PERSISTS = {"section", "song", "phrase"}
 # units a condition on an attribute may be written in (None = bare number)
 _CONDITION_UNITS = {
@@ -1054,6 +1054,75 @@ class Parser:
                     self.peek(),
                 )
         persist = "section"
+        arc_radius = arc_sweep = arc_center = arc_orientation = None
+        # arc clauses: comma-separated, between the shape and persist,
+        # arc builds only. radius px (default 400), sweep deg (default
+        # 90), center (x, y) (default stage centre), orientation
+        # tangent (default) | upright. bounds are checked here so a bad
+        # value fails at compile time with its location, not mid-render.
+        while self.peek().type == ",":
+            nxt = self.peek(1)
+            if nxt.type == "IDENT" and nxt.value.lower() == "persist":
+                break
+            if nxt.type == "{":
+                break
+            self.next()  # consume ","
+            kw = self.peek()
+            if self._is_kw(kw, "radius"):
+                if shape != "arc":
+                    self.error(
+                        "radius only applies to an arc build -- this "
+                        f"build is {shape!r}", kw)
+                self.next()
+                if arc_radius is not None:
+                    self.error("radius given twice in one arc build", kw)
+                arc_radius = self._parse_number_with_unit("px")
+                if arc_radius.value <= 0:
+                    self.error(
+                        f"arc radius must be > 0, not "
+                        f"{arc_radius.value}", kw)
+            elif self._is_kw(kw, "sweep"):
+                if shape != "arc":
+                    self.error(
+                        "sweep only applies to an arc build -- this "
+                        f"build is {shape!r}", kw)
+                self.next()
+                if arc_sweep is not None:
+                    self.error("sweep given twice in one arc build", kw)
+                arc_sweep = self._parse_number_with_unit("deg")
+                if arc_sweep.value <= 0 or arc_sweep.value > 360:
+                    self.error(
+                        f"arc sweep must be over 0 and at most 360 "
+                        f"degrees, not {arc_sweep.value}", kw)
+            elif self._is_kw(kw, "center"):
+                if shape != "arc":
+                    self.error(
+                        "center only applies to an arc build -- this "
+                        f"build is {shape!r}", kw)
+                self.next()
+                if arc_center is not None:
+                    self.error("center given twice in one arc build", kw)
+                arc_center = self._parse_offset()
+            elif self._is_kw(kw, "orientation"):
+                if shape != "arc":
+                    self.error(
+                        "orientation only applies to an arc build -- "
+                        f"this build is {shape!r}", kw)
+                self.next()
+                if arc_orientation is not None:
+                    self.error(
+                        "orientation given twice in one arc build", kw)
+                arc_orientation = self._expect_ident().lower()
+                if arc_orientation not in ("tangent", "upright"):
+                    self.error(
+                        f"unknown arc orientation "
+                        f"{arc_orientation!r} -- expected tangent or "
+                        f"upright", kw)
+            else:
+                self.error(
+                    f"unknown clause {kw.value!r} in a build -- "
+                    f"expected radius, sweep, center, or orientation "
+                    f"(arc builds) or persist", kw)
         self._accept(",")
         if self._is_kw(self.peek(), "persist"):
             self.next()
@@ -1086,6 +1155,8 @@ class Parser:
         return ast.Build(
             target=target, shape=shape, persist=persist,
             moves=moves, line=start.line,
+            arc_radius=arc_radius, arc_sweep=arc_sweep,
+            arc_center=arc_center, arc_orientation=arc_orientation,
         )
 
     def _parse_sugar(self):

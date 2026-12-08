@@ -77,12 +77,14 @@ Composition rules (decisions taken here, flagged in the test record):
     column of lyric-line rows, <=4 rows per chunk, bricks land in
     sung order — the four shapes share this slot layout; the build
     block's prims carry the landing, e.g. slide-from-left vs
-    rise-from-below). arc was removed from the grammar in 0.8.2 — no
-    arc geometry in the slot layout — so it fails at compile/validate
-    time, never here. layout ``pun`` is an error (it needs an
-    asset). create ``svg``/``formula`` units are errors; create
-    ``dust``/``ring`` use kinetic.py's spawn helpers with the block's
-    moves layered on top.
+    rise-from-below). arc is its own slot layout (one circular arc,
+    all the target's words in sung order — radius/sweep/center/
+    orientation, see _arc_slots; the arc was removed from the grammar
+    in 0.8.2 for want of geometry and implemented in 0.8.3 with the
+    geometry the spec now defines). layout ``pun`` is an error (it
+    needs an asset). create ``svg``/``formula`` units are errors;
+    create ``dust``/``ring`` use kinetic.py's spawn helpers with the
+    block's moves layered on top.
   - a link fires once, at build time: the trigger time is computed
     from the referenced element's tween schedule (event lands/starts/
     ends, an opacity-style condition solved by sampling the schedule,
@@ -119,8 +121,10 @@ Coverage matrix (v0.2 feature -> status):
                                                 column of line rows;
                                                 prims carry the
                                                 landing)
-  build arc                                     not a shape (removed
-                                                from the grammar, 0.8.2)
+  build arc                                     implemented (one
+                                                circular arc, words by
+                                                width, tangent or
+                                                upright; 0.8.3)
   build persist section / song / phrase         implemented
   layout line / center-stack / structure        implemented
   layout pun                                    ERROR (needs asset)
@@ -1253,6 +1257,82 @@ def _slot_for_word_structure(ctx, word_idx):
     return ctx._struct_slots[word_idx]
 
 
+def _arc_num(arc, key, default):
+    v = (arc or {}).get(key)
+    if isinstance(v, dict):
+        return float(v.get("value", default))
+    if v is None:
+        return float(default)
+    return float(v)
+
+
+def _arc_slots(ctx, widxs, arc):
+    """Slot layout for an arc build: all the target's words on ONE
+    circular arc, in sung order, centred on 12 o'clock. Returns
+    {word_idx: (cx, cy, size, rotation_deg)} where rotation is the
+    tangent angle (0 for upright). The arc is the part of a circle of
+    radius `radius` around `center` (default the stage centre);
+    `sweep` is the total angle in degrees (default 90). Words are
+    spaced by rendered width: a word of width w takes w / radius
+    radians, one space-width gap between words, the whole run centred
+    on the arc. Font size is fitted like _fit_line_rows: the largest
+    size whose run fits inside the sweep wins, floor 24px."""
+    arc = arc or {}
+    radius = _arc_num(arc, "radius", 400)
+    sweep = _arc_num(arc, "sweep", 90)
+    orient = arc.get("orientation") or "tangent"
+    if radius <= 0:
+        raise RenderPlanError(f"arc radius must be > 0, not {radius}")
+    if not 0 < sweep <= 360:
+        raise RenderPlanError(
+            f"arc sweep must be over 0 and at most 360 degrees, "
+            f"not {sweep}")
+    if orient not in ("tangent", "upright"):
+        raise RenderPlanError(
+            f"unknown arc orientation {orient!r} -- expected tangent "
+            f"or upright")
+    center = arc.get("center")
+    if isinstance(center, dict):
+        cx0 = _offset_px(*_num_axis(center["x"]))
+        cy0 = _offset_px(*_num_axis(center["y"]))
+    else:
+        cx0, cy0 = W // 2, H // 2
+    sweep_rad = math.radians(sweep)
+    slots = {}
+    if not widxs:
+        return slots
+    size = 24
+    widths = []
+    space = 0.0
+    for cand in range(BASE_FONT, 23, -5):
+        font = ImageFont.truetype(ctx.font, cand)
+        widths = [font.getlength(ctx.words[i]["word"]) for i in widxs]
+        space = font.getlength(" ")
+        if (sum(widths) + space * (len(widths) - 1)) / radius <= sweep_rad:
+            size = cand
+            break
+    else:
+        font = ImageFont.truetype(ctx.font, 24)
+        widths = [font.getlength(ctx.words[i]["word"]) for i in widxs]
+        space = font.getlength(" ")
+        print(f"  WARNING: arc run fell to 24px floor (overhangs "
+              f"{sweep}deg sweep)", flush=True)
+    total = sum(widths) + space * (len(widths) - 1)
+    theta = -total / radius / 2.0  # start angle, radians from 12 o'clock
+    for i, w in zip(widxs, widths):
+        span = w / radius
+        mid = theta + span / 2.0
+        x = cx0 + radius * math.sin(mid)
+        y = cy0 - radius * math.cos(mid)
+        # tangent: the baseline follows the arc. a word at angle mid
+        # clockwise from 12 o'clock has its tangent tilted mid
+        # clockwise, and PIL rotates counter-clockwise, so -mid.
+        rot = -math.degrees(mid) if orient == "tangent" else 0.0
+        slots[i] = (x, y, size, rot)
+        theta += span + space / radius
+    return slots
+
+
 def apply_build(ctx, build, scope_words, scope_lines, section_end,
                 scope_id):
     """A build directive: words land as bricks in the shape's slot
@@ -1272,8 +1352,12 @@ def apply_build(ctx, build, scope_words, scope_lines, section_end,
     words = []
     for ln in lines:
         words.extend(ctx.words_by_line.get(ln, []))
-    for chunk in _chunk_lines(lines):
-        register_structure_chunk(ctx, chunk)
+    if shape == "arc":
+        # one arc for the whole target, no row chunking.
+        arc_slots = _arc_slots(ctx, words, build.get("arc"))
+    else:
+        for chunk in _chunk_lines(lines):
+            register_structure_chunk(ctx, chunk)
     for wi in words:
         wd = ctx.words[wi]
         if persist == "song":
@@ -1283,11 +1367,16 @@ def apply_build(ctx, build, scope_words, scope_lines, section_end,
         else:  # section
             clear = section_end if section_end is not None \
                 else ctx.duration
-        cx, cy, size = _slot_for_word_structure(ctx, wi)
+        if shape == "arc":
+            cx, cy, size, rot = arc_slots[wi]
+        else:
+            cx, cy, size = _slot_for_word_structure(ctx, wi)
+            rot = 0.0
         color = _color(ctx.colors, wd["voice"])
         img, _tw = text_image(wd["word"], ctx.font, size, color)
         el = Element(img, cx, cy, wd["start"], clear + OUT_DUR,
-                     color=color, tag=f"brick:{wd['word']}")
+                     color=color, base_rotation=rot,
+                     tag=f"brick:{wd['word']}")
         el.set_text_spec(wd["word"], ctx.font, size)
         el._layout = "structure"
         el._slot = (cx, cy)

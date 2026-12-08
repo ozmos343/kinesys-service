@@ -268,7 +268,7 @@ def _build_json(build):
         target_json = dict(build.target)
     else:
         target_json = _target_json(build.target)
-    return {
+    out = {
         "kind": "build",
         "target": target_json,
         "shape": build.shape,
@@ -278,6 +278,24 @@ def _build_json(build):
             for m in build.moves
         ],
     }
+    if build.shape == "arc":
+        # 0.8.3: the arc geometry, defaults filled in so the JSON is
+        # self-describing; centre stays None when unwritten and the
+        # renderer defaults it to the stage centre.
+        out["arc"] = {
+            "radius": _numval(build.arc_radius)
+            if build.arc_radius is not None
+            else {"value": 400, "unit": "px"},
+            "sweep": _numval(build.arc_sweep)
+            if build.arc_sweep is not None
+            else {"value": 90, "unit": "deg"},
+            "center": {
+                "x": _numval(build.arc_center["x"]),
+                "y": _numval(build.arc_center["y"]),
+            } if build.arc_center is not None else None,
+            "orientation": build.arc_orientation or "tangent",
+        }
+    return out
 
 
 def _directive_json(directive):

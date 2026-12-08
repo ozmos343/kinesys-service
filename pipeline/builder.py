@@ -135,7 +135,11 @@ RULES:
   exists (default 1.0s). The prims in the block act on the spawned unit.
 - build — a directive: `build lines 5..22 as square, persist section { scale:
   0.5 -> 1.0, 0.25s fixed, ease-out-back }`. Shapes: square | grid | row |
-  column. Persist: section | song | phrase.
+  column | arc. Persist: section | song | phrase. Arc builds lay the
+  target's words on one circular arc: `build lines 5..22 as arc, radius
+  400, sweep 90, persist section` (radius px default 400, sweep degrees
+  default 90, optional center (x, y) default stage centre, orientation
+  tangent default | upright).
 - Named prims: `prim "drop" = rotation: pivot (50%, -120%), -38deg -> 0deg, 0.35s
   fixed, ease-out-back`, then `when "drop" lands then ...`.
 - Groups: `group hook = lines 23..30` (several ranges allowed, comma-separated),

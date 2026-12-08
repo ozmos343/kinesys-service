@@ -75,10 +75,18 @@ class Build:
     # v0.2: a build directive -- a group of units built into a geometric
     # structure. target is a lyric-range dict or a Target (group, ...).
     target: object
-    shape: str = "square"         # square | grid | row | column
+    shape: str = "square"         # square | grid | arc | row | column
     persist: str = "section"      # section | song | phrase
     moves: list = field(default_factory=list)   # prims on each brick as it lands
     line: int = 0
+    # arc only (0.8.3): radius px, sweep deg, center (x, y) coords,
+    # orientation tangent | upright. None = not written; the compiler
+    # fills the radius/sweep/orientation defaults, the renderer the
+    # centre default (stage centre).
+    arc_radius: object = None     # NumVal | None
+    arc_sweep: object = None      # NumVal | None
+    arc_center: object = None     # {"x": NumVal, "y": NumVal} | None
+    arc_orientation: str | None = None
 
 
 @dataclass

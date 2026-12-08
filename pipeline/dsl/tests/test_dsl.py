@@ -639,17 +639,24 @@ class TestBuildDirective(unittest.TestCase):
         plan = self._playbook(
             '  group hook = lines 23..30\n'
             '  section hook, lines 23..30 {\n'
-            '    build group[hook] as grid, persist song {\n'
+            '    build group[hook] as arc, radius 400, sweep 90, '
+            'persist song {\n'
             '      scale: 0.5 -> 1.0, 0.25s fixed, ease-out-back\n'
             '    }\n'
             '  }\n'
         )
         build = plan["sections"][0]["directives"][0]
-        self.assertEqual(build["shape"], "grid")
+        self.assertEqual(build["shape"], "arc")
         self.assertEqual(build["persist"], "song")
         self.assertEqual(build["target"], {"kind": "group", "name": "hook"})
         self.assertEqual(len(build["moves"]), 1)
         self.assertEqual(build["moves"][0]["attribute"], "scale")
+        self.assertEqual(build["arc"], {
+            "radius": {"value": 400, "unit": "px"},
+            "sweep": {"value": 90, "unit": "deg"},
+            "center": None,
+            "orientation": "tangent",
+        })
 
     def test_build_word_range_target(self):
         plan = self._playbook(
@@ -678,19 +685,80 @@ class TestBuildDirective(unittest.TestCase):
         self.assertEqual(build["target"], {"lines": [61, 64]})
         self.assertEqual(len(build["moves"]), 1)
 
-    def test_build_arc_shape_rejected(self):
-        # arc was removed from the grammar in 0.8.2: it needs real
-        # curve geometry the spec never defined, and the renderer
-        # rejected it mid-render. it must now fail at compile time,
-        # naming the supported shapes.
+    def test_build_arc_full_params(self):
+        # arc is a real shape again in 0.8.3, with geometry: radius,
+        # sweep, center, orientation. every clause written out.
+        plan = self._playbook(
+            '  section hook, lines 23..30 {\n'
+            '    build lines 23..30 as arc, radius 500px, sweep 120deg, '
+            'center (512, 600), orientation upright, persist song\n'
+            '  }\n'
+        )
+        build = plan["sections"][0]["directives"][0]
+        self.assertEqual(build["shape"], "arc")
+        self.assertEqual(build["arc"], {
+            "radius": {"value": 500, "unit": "px"},
+            "sweep": {"value": 120, "unit": "deg"},
+            "center": {"x": {"value": 512, "unit": "px"},
+                       "y": {"value": 600, "unit": "px"}},
+            "orientation": "upright",
+        })
+
+    def test_build_arc_defaults(self):
+        # bare `as arc`: radius 400, sweep 90, stage centre (None
+        # here — the renderer defaults it), orientation tangent.
+        plan = self._playbook(
+            '  section hook, lines 23..30 {\n'
+            '    build lines 23..30 as arc, persist section\n'
+            '  }\n'
+        )
+        build = plan["sections"][0]["directives"][0]
+        self.assertEqual(build["shape"], "arc")
+        self.assertEqual(build["arc"], {
+            "radius": {"value": 400, "unit": "px"},
+            "sweep": {"value": 90, "unit": "deg"},
+            "center": None,
+            "orientation": "tangent",
+        })
+
+    def test_build_arc_bad_radius_is_an_error(self):
+        for bad in ("radius 0", "radius -10"):
+            with self.assertRaises(DSLError) as ctx:
+                self._playbook(
+                    '  section hook, lines 23..30 {\n'
+                    f'    build lines 23..30 as arc, {bad}\n'
+                    '  }\n'
+                )
+            self.assertIn("radius must be > 0", str(ctx.exception))
+
+    def test_build_arc_bad_sweep_is_an_error(self):
+        for bad in ("sweep 0", "sweep 361"):
+            with self.assertRaises(DSLError) as ctx:
+                self._playbook(
+                    '  section hook, lines 23..30 {\n'
+                    f'    build lines 23..30 as arc, {bad}\n'
+                    '  }\n'
+                )
+            self.assertIn("sweep must be over 0 and at most 360",
+                          str(ctx.exception))
+
+    def test_build_arc_bad_orientation_is_an_error(self):
         with self.assertRaises(DSLError) as ctx:
             self._playbook(
                 '  section hook, lines 23..30 {\n'
-                '    build lines 23..30 as arc, persist song\n'
+                '    build lines 23..30 as arc, orientation sideways\n'
                 '  }\n'
             )
-        self.assertIn("unknown build shape 'arc'", str(ctx.exception))
-        self.assertIn("column, grid, row, square", str(ctx.exception))
+        self.assertIn("unknown arc orientation", str(ctx.exception))
+
+    def test_build_arc_clause_on_square_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  section intro, lines 1..4 {\n'
+                '    build lines 1..4 as square, radius 400\n'
+                '  }\n'
+            )
+        self.assertIn("only applies to an arc build", str(ctx.exception))
 
     def test_build_unknown_shape_is_an_error(self):
         with self.assertRaises(DSLError) as ctx:
