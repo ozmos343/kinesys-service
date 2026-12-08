@@ -1012,5 +1012,130 @@ class TestPlaybookTopLevel(unittest.TestCase):
         self.assertIn("playbook or strategy level", str(ctx.exception))
 
 
+class TestFractionalStretch(unittest.TestCase):
+    # 0.8.5: `stretch <rational>` — a fraction of the element's
+    # window. the V4 tracking-spread shape (spread over half the
+    # window, close over the other half) is the motivating case.
+
+    def _strategy(self, body):
+        return compile_source(
+            'strategy "t" {\n' + body + "\n}\n", filename="t.strat",
+        )
+
+    def test_stretch_half_fraction(self):
+        plan = self._strategy(
+            '  tracking: 0px -> 26px, stretch 1/2\n'
+        )
+        self.assertEqual(plan["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+
+    def test_stretch_fraction_forms_are_the_same_value(self):
+        # decimals, fractions and percentages all mean the same
+        # value, per the spec's numbers section.
+        for form in ("1/2", "0.5", "50%"):
+            plan = self._strategy(
+                f'  tracking: 0px -> 26px, stretch {form}\n'
+            )
+            self.assertEqual(plan["moves"][0]["duration"], {
+                "mode": "stretch", "fraction": {"num": 1, "den": 2},
+            })
+
+    def test_stretch_fraction_reduces(self):
+        plan = self._strategy('  tracking: 0px -> 26px, stretch 2/4\n')
+        self.assertEqual(plan["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+        plan = self._strategy('  tracking: 0px -> 26px, stretch 1/3\n')
+        self.assertEqual(plan["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 3},
+        })
+
+    def test_stretch_one_is_the_full_window(self):
+        plan = self._strategy('  tracking: 0px -> 26px, stretch 1\n')
+        self.assertEqual(plan["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 1},
+        })
+
+    def test_plain_stretch_is_unchanged(self):
+        # no fraction key at all: v0.2 playbooks compile byte-identical.
+        plan = self._strategy('  tracking: 0px -> 26px, stretch\n')
+        self.assertEqual(plan["moves"][0]["duration"], {"mode": "stretch"})
+
+    def test_over_stretch_fraction(self):
+        plan = self._strategy(
+            '  tracking: 0px -> 26px, over stretch 1/2\n'
+        )
+        self.assertEqual(plan["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+
+    def test_stretch_fraction_with_other_clauses(self):
+        plan = self._strategy(
+            '  tracking: 0px -> 26px, stretch 1/2, ease-in-out-cubic, '
+            'hold 0.1s\n'
+        )
+        move = plan["moves"][0]
+        self.assertEqual(move["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+        self.assertEqual(move["easing"], "ease_in_out_cubic")
+        self.assertEqual(move["hold"], 0.1)
+
+    def test_v4_spread_close_shape_compiles(self):
+        # the exact v2 shape, not the proof's full-window + snap
+        # approximation: spread over half the window, close over the
+        # other half, the close fired by the tracking condition.
+        plan = compile_source(
+            'playbook "p" for song demo_song {\n'
+            '  section v4, lines 53..60 {\n'
+            '    tracking word[1] of line[53], 0px -> 36px, stretch 1/2, '
+            'ease-in-out-cubic\n'
+            '    when word[1] of line[53].tracking >= 36 then '
+            'tracking: 36px -> 0px, stretch 1/2, ease-in-out-cubic, '
+            'on word[1] of line[53]\n'
+            '  }\n'
+            '}\n',
+            filename="p.play",
+        )
+        section = plan["sections"][0]
+        self.assertEqual(section["moves"][0]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+        self.assertEqual(section["links"][0]["action"]["duration"], {
+            "mode": "stretch", "fraction": {"num": 1, "den": 2},
+        })
+
+    def test_stretch_zero_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._strategy('  tracking: 0px -> 26px, stretch 0\n')
+        self.assertIn("over 0 and at most 1", str(ctx.exception))
+
+    def test_stretch_over_one_is_an_error(self):
+        for form in ("2", "3/2", "150%"):
+            with self.assertRaises(DSLError) as ctx:
+                self._strategy(
+                    f'  tracking: 0px -> 26px, stretch {form}\n'
+                )
+            self.assertIn("over 0 and at most 1", str(ctx.exception))
+
+    def test_stretch_negative_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._strategy('  tracking: 0px -> 26px, stretch -1/2\n')
+        self.assertIn("over 0 and at most 1", str(ctx.exception))
+
+    def test_stretch_with_a_unit_is_an_error(self):
+        # a fraction is a bare number, not a duration.
+        with self.assertRaises(DSLError) as ctx:
+            self._strategy('  tracking: 0px -> 26px, stretch 0.5s\n')
+        self.assertIn("bare number", str(ctx.exception))
+
+    def test_fraction_literal_works_elsewhere_a_number_does(self):
+        # the lexer change is general: 1/2 is a number wherever a
+        # bare number is read.
+        plan = self._strategy('  opacity: 0 -> 1, stretch, stagger 1/2\n')
+        self.assertEqual(plan["moves"][0]["stagger"], 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

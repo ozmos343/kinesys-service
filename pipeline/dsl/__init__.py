@@ -1,8 +1,9 @@
-"""Kinetic typography DSL (v0.2): parse DSL text, compile it to a v2
+"""Kinetic typography DSL (v0.3): parse DSL text, compile it to a v2
 staging-plan JSON the renderer consumes.
 
 Two dialects, one grammar: a file is either a ``strategy`` or a
-``playbook``. See dsl-spec-2026-12-04.md for the full grammar (v0.2).
+``playbook``. See dsl-spec-2026-12-04.md for the full grammar (v0.3:
+fractional stretch, ``stretch 1/2``).
 """
 
 from .compiler import compile_ast, compile_source

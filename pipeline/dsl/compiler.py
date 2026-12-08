@@ -163,10 +163,17 @@ def _target_json(t):
     return out
 
 
-def _duration_json(mode, value):
+def _duration_json(mode, value, fraction=None):
     out = {"mode": mode}
     if value is not None:
         out["value"] = _num(value)
+    if fraction is not None:
+        # 0.8.5: fractional stretch — the exact rational, reduced
+        # (2/4 compiles to 1/2), same {"num", "den"} shape as the
+        # beat-grid proposal's `every` value.
+        out["fraction"] = {
+            "num": fraction.numerator, "den": fraction.denominator,
+        }
     return out
 
 
@@ -221,7 +228,10 @@ def _prim_json(prim, default_granularity="word", default_target_json=None):
     if prim.name is not None:
         out["name"] = prim.name
     out.update(_value_json(prim.attribute, prim.value))
-    out["duration"] = _duration_json(prim.duration_mode, prim.duration_value)
+    out["duration"] = _duration_json(
+        prim.duration_mode, prim.duration_value,
+        getattr(prim, "duration_fraction", None),
+    )
     out["easing"] = prim.easing
     out["hold"] = _num(prim.hold)
     out["stagger"] = prim.stagger

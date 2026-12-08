@@ -53,7 +53,10 @@ Value interpretations (the DSL spec leaves these to the renderer):
               exempt: partition_times already sequences them).
   duration  — ``stretch`` tweens run the element's window (word sung
               duration, or one letter slice); ``fixed`` tweens run the
-              given clock seconds.
+              given clock seconds. ``stretch 1/2`` (0.8.5) runs a
+              fraction of the window — the fraction is a rational in
+              (0, 1], expanded here at render time because the window
+              comes from the job's fresh word timings.
 
 Composition rules (decisions taken here, flagged in the test record):
   - an element is identified by (granularity, unit). the FIRST layout
@@ -91,6 +94,20 @@ Composition rules (decisions taken here, flagged in the test record):
     ``is visible`` = enter, ``is hidden`` = exit, a named prim =
     that prim's tween end, a named invocation = that invocation's
     span) and the action's prims/create are scheduled from it.
+  - linger / overhang (0.8.5, oz's standing invariant: a tween may
+    linger but must never block the next element from occurring on
+    time): tween durations never drive element exit — an element
+    exits on its layout schedule (active end + OUT_DUR) whatever its
+    tweens do — so a lingering tween can never block the next
+    element, and linger is per-element, not global. a fractional
+    stretch that starts at its element's own start ends at most at
+    the window end; one that starts late (a link trigger, a
+    stagger) may end past the element's exit, in which case it runs
+    its full authored duration, holds its final value, and the
+    staging notes say so. the video is rendered to exactly the
+    audio duration, so nothing past the song end is ever rendered:
+    overhang past the song end is bounded by construction (0s of
+    video), and needs no cap.
   - anything else the plan asks for that cannot be expressed fails
     the job with a RenderPlanError naming the unsupported feature —
     never a silent wrong render. see COVERAGE below.
@@ -109,6 +126,11 @@ Coverage matrix (v0.2 feature -> status):
   condition links (attr threshold / visible)   implemented (sampling)
   prims position/scale/rotation/opacity/color/ implemented
   blur/tracking/skew                            implemented
+  fractional stretch (`stretch 1/2`)            implemented (0.8.5;
+                                                fraction of the window,
+                                                render-time expansion;
+                                                overrun noted, never
+                                                blocking — see above)
   kerning pair (from 0) / kerning bare          implemented / fallback
                                                 to tracking
   kerning pair (nonzero from)                   ERROR
@@ -885,6 +907,25 @@ def _position_offsets(move):
 def _tween_dur(move, window):
     d = move["duration"]
     if d["mode"] == "stretch":
+        # 0.8.5: fractional stretch — a rational share of the window,
+        # expanded here at render time because the window comes from
+        # the job's fresh word timings (the same reason pulse
+        # expansion would be render-time). the compiler already
+        # rejects fractions outside (0, 1]; a hand-written plan
+        # carrying one is rejected here too, not silently clamped.
+        frac = d.get("fraction")
+        if frac is not None:
+            try:
+                num = int(frac["num"])
+                den = int(frac["den"])
+            except (KeyError, TypeError, ValueError):
+                raise RenderPlanError(
+                    f"stretch fraction {frac!r} needs integer num/den")
+            if den <= 0 or num <= 0 or num > den:
+                raise RenderPlanError(
+                    f"stretch fraction {num}/{den} is out of range — a "
+                    "fraction of the window must be over 0 and at most 1")
+            return max(window * num / den, 0.01), "stretch"
         return max(window, 0.01), "stretch"
     if d["mode"] == "fixed":
         if "value" not in d:
@@ -915,6 +956,23 @@ def apply_prim_to_element(ctx, move, el, t0, window, stagger_idx=0,
         # letters are exempt: partition_times already sequences them.
         t0 = t0 + stagger_idx * float(move["stagger"]) * max(window, 0.01)
     dur, mode = _tween_dur(move, window)
+    if move.get("duration", {}).get("fraction") is not None \
+            and t0 + dur > el.exit + 1e-9:
+        # fractional stretch, overrun (0.8.5): a tween that starts
+        # late — a link trigger, or a stagger — can end past its
+        # element's exit. it runs its full authored duration and
+        # holds its final value (Tween.value_at clamps); the element
+        # still exits on its own layout schedule, so the linger can
+        # never block the next element — but the tail is invisible
+        # (the element is not drawn outside [enter, exit]), so the
+        # staging notes say so instead of staying silent. a
+        # fractional stretch that starts at the element's own start
+        # can never overrun: it ends at most at the window end.
+        ctx.note(
+            f"fractional stretch on {attr} of {el.tag or 'element'} "
+            f"ends {t0 + dur - el.exit:.2f}s past the element exit — "
+            "the tween holds its final value and the element still "
+            "exits on schedule")
     if attr == "position":
         (fx, fy), (tx, ty) = _position_offsets(move)
         sx, sy = el._slot

@@ -16,6 +16,7 @@ Statements are newline-terminated; blocks use ``{ ... }``.
 """
 
 import re
+from fractions import Fraction
 
 from . import ast_nodes as ast
 from .errors import DSLError
@@ -530,6 +531,40 @@ class Parser:
             tok,
         )
 
+    def _parse_stretch_fraction(self, tok):
+        """A stretch fraction: the NUMBER token after `stretch`.
+
+        A bare rational — `1/2`, `0.5`, `50%` — naming a fraction of
+        the element's window. The valid range is over 0 and at most 1:
+        `stretch 1` is the full window (the same as plain `stretch`),
+        and anything 0, negative, or over 1 is an error, not a silent
+        clamp — a fraction over the window is not a fraction of it.
+        A unit other than % is an error: a fraction is not a duration.
+        """
+        if tok.unit is not None and tok.unit != "%":
+            self.error(
+                "a stretch fraction is a bare number (1/2, 0.5, 50%), "
+                f"not a duration -- got {tok.value}{tok.unit}",
+                tok,
+            )
+        if getattr(tok, "fraction", None) is not None:
+            frac = tok.fraction
+        elif tok.unit == "%":
+            frac = Fraction(str(tok.value)) / 100
+        else:
+            frac = Fraction(str(tok.value))
+        shown = (
+            f"{frac.numerator}/{frac.denominator}"
+            if frac.denominator != 1 else str(frac.numerator)
+        )
+        if frac <= 0 or frac > 1:
+            self.error(
+                "a stretch fraction must be over 0 and at most 1 "
+                f"(half the window is 'stretch 1/2'), not {shown}",
+                tok,
+            )
+        return frac
+
     def _parse_easing(self):
         tok = self.peek()
         if tok.type != "IDENT":
@@ -752,15 +787,23 @@ class Parser:
             if tok.type == "NUMBER":
                 prim.duration_value = self._parse_duration_number()
                 prim.duration_mode = "fixed"
+                prim.duration_fraction = None
                 if self._kw(self.peek()) in ("fixed", "stretch"):
                     prim.duration_mode = self.next().value.lower()
             elif self._is_kw(tok, "over"):
                 self.next()
                 if self._kw(self.peek()) in ("fixed", "stretch"):
                     prim.duration_mode = self.next().value.lower()
+                    if prim.duration_mode == "stretch" \
+                            and self.peek().type == "NUMBER":
+                        prim.duration_fraction = \
+                            self._parse_stretch_fraction(self.next())
+                    else:
+                        prim.duration_fraction = None
                 else:
                     prim.duration_value = self._parse_duration_number()
                     prim.duration_mode = "fixed"
+                    prim.duration_fraction = None
                     if self._kw(self.peek()) in ("fixed", "stretch"):
                         prim.duration_mode = self.next().value.lower()
             elif self._is_kw(tok, "ease") or self._is_kw(tok, "easing"):
@@ -814,6 +857,15 @@ class Parser:
                 self.next()
                 prim.duration_mode = "stretch"
                 prim.duration_value = None
+                # 0.8.5: `stretch 1/2` — a fraction of the window.
+                # a NUMBER directly after `stretch` (no comma) can
+                # only be the fraction; the next clause starts with
+                # a comma.
+                if self.peek().type == "NUMBER":
+                    prim.duration_fraction = \
+                        self._parse_stretch_fraction(self.next())
+                else:
+                    prim.duration_fraction = None
             else:
                 self.error(
                     f"unexpected clause {tok.describe()} -- expected a "

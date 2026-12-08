@@ -18,6 +18,7 @@ A '#' starts a comment, except when it starts a color (#rgb / #rrggbb).
 
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 
 from .errors import DSLError
 
@@ -36,6 +37,10 @@ class Token:
     unit: str | None = None   # for NUMBER: 's' | 'ms' | 'px' | 'deg' | '%' | None
     line: int = 0
     col: int = 0
+    # for NUMBER: the exact rational when the literal was written as a
+    # fraction (1/2 -> Fraction(1, 2)); None otherwise. value stays the
+    # float, so every existing consumer is untouched.
+    fraction: object = None
 
     def is_kw(self, word):
         return self.type == "IDENT" and str(self.value).lower() == word
@@ -149,6 +154,27 @@ def tokenize(source, filename="<string>"):
             continue
 
         if ch == "/":
+            # a fraction literal (0.8.5): a bare number followed by
+            # /digits — 1/2, -1/2, or with spaces, 1 / 2. a regex
+            # never follows a bare number in this language (regexes
+            # follow `replace` and the like), so a '/' after one,
+            # followed by a digit, is a denominator, not a pattern.
+            # the previous NUMBER token is rewritten in place: its
+            # float value becomes the quotient and its exact rational
+            # is kept on .fraction.
+            if (tokens and tokens[-1].type == "NUMBER"
+                    and tokens[-1].unit is None
+                    and i + 1 < n and source[i + 1].isdigit()):
+                prev = tokens[-1]
+                j = i + 1
+                while j < n and source[j].isdigit():
+                    j += 1
+                frac = Fraction(str(prev.value)) / int(source[i + 1:j])
+                prev.value = float(frac)
+                prev.fraction = frac
+                col += j - i
+                i = j
+                continue
             pattern, j = _scan_regex(source, i, line, col, filename)
             emit("REGEX", pattern, tline=line, tcol=col)
             col += j - i

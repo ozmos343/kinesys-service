@@ -47,6 +47,9 @@ class Prim:
     value: PrimValue | None = None
     duration_mode: str = "stretch"   # stretch | fixed
     duration_value: float | None = None   # seconds; None when stretch
+    # 0.8.5: a fraction of the window (Fraction) when the duration is
+    # written `stretch 1/2`; None for plain `stretch` (the full window).
+    duration_fraction: object = None
     easing: str = "linear"
     hold: float = 0.0             # seconds
     stagger: float | None = None  # fraction of the window, 0..1
