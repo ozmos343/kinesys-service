@@ -396,6 +396,26 @@ def run_job(job_id):
                           "--words", words, "--alignment", alignment,
                           "--audio", audio, "--out", video, "--font", FONT]
         _run_step(job_id, status, "rendering", render_cmd)
+        # Render timing breakdown (0.8.7): the renderer writes
+        # render-timing.json next to video.mp4 — per-phase timings
+        # from inside the render itself (load / staging / frame
+        # loop / ffmpeg drain, slowest phase, slowest frames).
+        # Merge it into the render stage so the status poll carries
+        # it; a missing file never fails the job.
+        try:
+            with open(os.path.join(job_dir,
+                                   "render-timing.json")) as f:
+                breakdown = json.load(f)
+            breakdown["stage_seconds"] = status["stages"]["rendering"]["seconds"]
+            status["stages"]["rendering"]["breakdown"] = breakdown
+            _write_status(job_id, status)
+            _log(job_id,
+                 f"--- rendering breakdown: slowest phase "
+                 f"{breakdown.get('slowest_phase')} "
+                 f"({breakdown.get('slowest_phase_seconds')}s of "
+                 f"{breakdown.get('total_s')}s) ---\n")
+        except (OSError, ValueError):
+            pass
         status["video"] = {"bytes": os.path.getsize(video),
                            "path": "video.mp4"}
         status["status"] = "done"

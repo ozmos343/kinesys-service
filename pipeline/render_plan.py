@@ -182,6 +182,7 @@ sys.path.insert(0, HERE)
 from kinetic import (Element, Renderer, Tween, EASINGS, fit_font_size,
                      text_image, split_word_to_letters, partition_times,
                      spawn_dust, spawn_ring)
+from render_timing import RenderClock
 from PIL import ImageFont
 
 FONT_DEFAULT = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
@@ -1872,57 +1873,67 @@ def main():
         print(f"font not found: {args.font} — refusing to render with "
               f"a substitute font", file=sys.stderr)
         return 2
+    # render timing (0.8.7): per-phase breakdown, written to
+    # render-timing.json next to --out and merged into the job
+    # status by the worker — see pipeline/render_timing.py.
+    clock = RenderClock(args.out, "render_plan")
     try:
-        words_data = json.load(open(args.words))
-        align_data = json.load(open(args.alignment))
-        plan = json.load(open(args.plan))
-        if plan.get("format") != "kinetic-staging-plan" or \
-                plan.get("format_version") != 2:
-            raise RenderPlanError(
-                f"plan is not a v2 staging plan: format="
-                f"{plan.get('format')} version="
-                f"{plan.get('format_version')}")
-        duration = words_data["duration"]
-        whisper_words = words_data["words"]
-        events = align_data["events"]
-        words = build_display_words(whisper_words, events)
-        print(f"display words={len(words)} (whisper "
-              f"{len(whisper_words)}) lines={len(events)} "
-              f"duration={duration:.2f}s", flush=True)
-        methods = {}
-        for wd in words:
-            methods[wd["method"]] = methods.get(wd["method"], 0) + 1
-        print(f"  display-word methods: {methods}", flush=True)
+        with clock.phase("load"):
+            words_data = json.load(open(args.words))
+            align_data = json.load(open(args.alignment))
+            plan = json.load(open(args.plan))
+            if plan.get("format") != "kinetic-staging-plan" or \
+                    plan.get("format_version") != 2:
+                raise RenderPlanError(
+                    f"plan is not a v2 staging plan: format="
+                    f"{plan.get('format')} version="
+                    f"{plan.get('format_version')}")
+            duration = words_data["duration"]
+            whisper_words = words_data["words"]
+            events = align_data["events"]
+        with clock.phase("staging"):
+            with clock.sub("staging", "display_words"):
+                words = build_display_words(whisper_words, events)
+                print(f"display words={len(words)} (whisper "
+                      f"{len(whisper_words)}) lines={len(events)} "
+                      f"duration={duration:.2f}s", flush=True)
+                methods = {}
+                for wd in words:
+                    methods[wd["method"]] = methods.get(wd["method"], 0) + 1
+                print(f"  display-word methods: {methods}", flush=True)
 
-        colors = palette_colors(plan)
-        ctx = Ctx(words, events, duration, args.font, colors)
-        ctx.plan_groups = {g["name"]: g["ranges"]
-                           for g in plan.get("groups", [])}
-        # section map for phrase splitting (range sections only).
-        sec_of = {}
-        for s in plan.get("sections", []):
-            rng = s.get("range")
-            if rng:
-                lo, hi = rng["lines"]
-                for ln in range(lo, hi + 1):
-                    sec_of[ln] = s["name"]
-        ctx.section_of = lambda line_no: sec_of.get(line_no)
-        ctx.phrases = build_phrases(events, ctx.section_of)
+            with clock.sub("staging", "apply_plan"):
+                colors = palette_colors(plan)
+                ctx = Ctx(words, events, duration, args.font, colors)
+                ctx.plan_groups = {g["name"]: g["ranges"]
+                                   for g in plan.get("groups", [])}
+                # section map for phrase splitting (range sections only).
+                sec_of = {}
+                for s in plan.get("sections", []):
+                    rng = s.get("range")
+                    if rng:
+                        lo, hi = rng["lines"]
+                        for ln in range(lo, hi + 1):
+                            sec_of[ln] = s["name"]
+                ctx.section_of = lambda line_no: sec_of.get(line_no)
+                ctx.phrases = build_phrases(events, ctx.section_of)
 
-        resolver = Resolver(args.strat)
-        apply_plan(ctx, plan, resolver)
-        fallback_word_elements(ctx)
-        finalize_elements(ctx)
-        missing = [i for i in range(len(words))
-                   if i not in ctx.word_elements]
-        if missing:
-            raise RenderPlanError(
-                f"{len(missing)} words unstaged after fallback "
-                f"(first: {missing[:5]})")
-        print(f"elements={len(ctx.elements)} "
-              f"staged_words={len(ctx.word_elements)}", flush=True)
-        if ctx.notes:
-            print(f"notes: {len(ctx.notes)} (see log)", flush=True)
+                resolver = Resolver(args.strat)
+                apply_plan(ctx, plan, resolver)
+            with clock.sub("staging", "fallback"):
+                fallback_word_elements(ctx)
+            with clock.sub("staging", "finalize"):
+                finalize_elements(ctx)
+            missing = [i for i in range(len(words))
+                       if i not in ctx.word_elements]
+            if missing:
+                raise RenderPlanError(
+                    f"{len(missing)} words unstaged after fallback "
+                    f"(first: {missing[:5]})")
+            print(f"elements={len(ctx.elements)} "
+                  f"staged_words={len(ctx.word_elements)}", flush=True)
+            if ctx.notes:
+                print(f"notes: {len(ctx.notes)} (see log)", flush=True)
     except RenderPlanError as exc:
         print(f"render_plan: unsupported: {exc}", file=sys.stderr)
         return 1
@@ -1957,27 +1968,38 @@ def main():
     last_key = None
     last_bytes = None
     rendered = reused = 0
-    for f in range(n_frames):
-        t = args.start + f / FPS
-        key = renderer.state_key(t, ctx.elements)
-        if key == last_key and last_bytes is not None:
-            proc.stdin.write(last_bytes)
-            reused += 1
-            continue
-        frame = renderer.frame(t, ctx.elements)
-        b = frame.tobytes()
-        proc.stdin.write(b)
-        last_key, last_bytes = key, b
-        rendered += 1
-        if f % 1200 == 0:
-            print(f"  frame {f}/{n_frames} t={t:.1f}s "
-                  f"rendered={rendered} reused={reused} "
-                  f"elapsed={time.time() - t0:.0f}s", flush=True)
-    proc.stdin.close()
-    proc.wait()
+    clock.loop_start(n_frames)
+    with clock.phase("frame_loop"):
+        for f in range(n_frames):
+            t = args.start + f / FPS
+            k0 = time.perf_counter()
+            key = renderer.state_key(t, ctx.elements)
+            k1 = time.perf_counter()
+            if key == last_key and last_bytes is not None:
+                w0 = time.perf_counter()
+                proc.stdin.write(last_bytes)
+                clock.note_frame(k1 - k0, 0.0,
+                                 time.perf_counter() - w0, f, t,
+                                 rendered=False)
+                reused += 1
+            else:
+                frame = renderer.frame(t, ctx.elements)
+                b = frame.tobytes()
+                r1 = time.perf_counter()
+                proc.stdin.write(b)
+                clock.note_frame(k1 - k0, r1 - k1,
+                                 time.perf_counter() - r1, f, t)
+                last_key, last_bytes = key, b
+                rendered += 1
+            if f % 1200 == 0:
+                clock.progress(f, n_frames, t, rendered, reused)
+    with clock.phase("ffmpeg_drain"):
+        proc.stdin.close()
+        proc.wait()
     print(f"done: {n_frames} frames ({rendered} rendered, {reused} reused) "
           f"in {time.time() - t0:.0f}s, ffmpeg exit={proc.returncode}",
           flush=True)
+    clock.finish()
     return proc.returncode
 
 

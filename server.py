@@ -78,7 +78,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.8.6")
+app = FastAPI(title="kinesys service", version="0.8.7")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
@@ -242,7 +242,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.8.6",
+    return {"ok": True, "service": "kinesys", "version": "0.8.7",
             "queue": worker._job_queue.qsize()}
 
 

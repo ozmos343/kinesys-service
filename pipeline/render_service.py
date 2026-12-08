@@ -37,6 +37,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from kinetic import (Element, Renderer, Tween, fit_font_size, text_image)
+from render_timing import RenderClock
 
 FONT_DEFAULT = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
 
@@ -124,16 +125,22 @@ def main():
         print(f"font not found: {args.font} — refusing to render with "
               f"a substitute font", file=sys.stderr)
         return 2
-    words_data = json.load(open(args.words))
-    align_data = json.load(open(args.alignment))
-    duration = words_data["duration"]
-    words = words_data["words"]
-    events = align_data["events"]
+    # render timing (0.8.7): per-phase breakdown, written to
+    # render-timing.json next to --out and merged into the job
+    # status by the worker — see pipeline/render_timing.py.
+    clock = RenderClock(args.out, "render_service")
+    with clock.phase("load"):
+        words_data = json.load(open(args.words))
+        align_data = json.load(open(args.alignment))
+        duration = words_data["duration"]
+        words = words_data["words"]
+        events = align_data["events"]
     t_end = args.end if args.end is not None else duration
     print(f"words={len(words)} lines={len(events)} duration={duration:.2f}s "
           f"render {args.start:.2f}-{t_end:.2f}s", flush=True)
 
-    elements = build_elements(words, events, duration, args.font)
+    with clock.phase("staging"):
+        elements = build_elements(words, events, duration, args.font)
     renderer = Renderer(W, H, FPS, bg=(0, 0, 0))
 
     cmd = ["ffmpeg", "-y", "-v", "error",
@@ -151,26 +158,37 @@ def main():
     last_key = None
     last_bytes = None
     rendered = reused = 0
-    for f in range(n_frames):
-        t = args.start + f / FPS
-        key = renderer.state_key(t, elements)
-        if key == last_key and last_bytes is not None:
-            proc.stdin.write(last_bytes)
-            reused += 1
-            continue
-        frame = renderer.frame(t, elements)
-        b = frame.tobytes()
-        proc.stdin.write(b)
-        last_key, last_bytes = key, b
-        rendered += 1
-        if f % 1200 == 0:
-            print(f"  frame {f}/{n_frames} t={t:.1f}s "
-                  f"rendered={rendered} reused={reused} "
-                  f"elapsed={time.time() - t0:.0f}s", flush=True)
-    proc.stdin.close()
-    proc.wait()
+    clock.loop_start(n_frames)
+    with clock.phase("frame_loop"):
+        for f in range(n_frames):
+            t = args.start + f / FPS
+            k0 = time.perf_counter()
+            key = renderer.state_key(t, elements)
+            k1 = time.perf_counter()
+            if key == last_key and last_bytes is not None:
+                w0 = time.perf_counter()
+                proc.stdin.write(last_bytes)
+                clock.note_frame(k1 - k0, 0.0,
+                                 time.perf_counter() - w0, f, t,
+                                 rendered=False)
+                reused += 1
+            else:
+                frame = renderer.frame(t, elements)
+                b = frame.tobytes()
+                r1 = time.perf_counter()
+                proc.stdin.write(b)
+                clock.note_frame(k1 - k0, r1 - k1,
+                                 time.perf_counter() - r1, f, t)
+                last_key, last_bytes = key, b
+                rendered += 1
+            if f % 1200 == 0:
+                clock.progress(f, n_frames, t, rendered, reused)
+    with clock.phase("ffmpeg_drain"):
+        proc.stdin.close()
+        proc.wait()
     print(f"done: {n_frames} frames ({rendered} rendered, {reused} reused) "
           f"in {time.time() - t0:.0f}s, ffmpeg exit={proc.returncode}", flush=True)
+    clock.finish()
     return proc.returncode
 
 
