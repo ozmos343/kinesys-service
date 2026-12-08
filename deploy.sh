@@ -35,7 +35,7 @@ echo "-- venv + pip deps --"
 if [ ! -x venv/bin/python ]; then python3 -m venv venv; fi
 venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q fastapi "uvicorn[standard]" python-multipart \
-  faster-whisper numpy pillow
+  faster-whisper numpy pillow httpx
 echo "-- swap (2G) --"
 if ! swapon --show | grep -q /swapfile; then
   sudo fallocate -l 2G /swapfile

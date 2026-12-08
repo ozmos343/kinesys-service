@@ -24,6 +24,11 @@ Endpoints:
   POST /dsl/validate        — {dsl, seed?, user_id?, guild_id?} ->
                              always 200 {valid, layers, errors,
                              warnings, normalized}
+  POST /builder/chat        — conversational builder turn: {job_id?
+                             or song?, messages} -> {reply, draft_dsl,
+                             valid, errors, warnings, model, attempts,
+                             normalized, tools_used}. Draft-only: the
+                             endpoint never renders or submits a job.
   GET  /prims               — the 10 layer-0 prims with attributes,
                              defaults, ranges, units, DSL syntax
   GET  /strategies          — the system library, compiled live from
@@ -50,7 +55,7 @@ import uuid
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Optional
 
 import worker
 
@@ -63,7 +68,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.7.0")
+app = FastAPI(title="kinesys service", version="0.8.0")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
@@ -76,9 +81,31 @@ _CORS_PATHS = (_re.compile(r"^/jobs/[^/]+$"),
                _re.compile(r"^/jobs/[^/]+/song$"),
                _re.compile(r"^/jobs/[^/]+/audio$"))
 
+# The builder chat is a cross-origin write, not a read: the
+# playground POSTs to it, so the preflight and the response carry
+# CORS headers only for the playground's own origin — never "*".
+# Any other origin gets no CORS headers (a browser blocks the
+# call); curl still works, same as unauthenticated POST /jobs.
+_BUILDER_PATH = _re.compile(r"^/builder/chat$")
+_PLAYGROUND_ORIGIN = "https://kinesys.casuconsulto.click"
+
 
 @app.middleware("http")
 async def _cors_playground_reads(request, call_next):
+    if (request.method in ("POST", "OPTIONS")
+            and _BUILDER_PATH.match(request.url.path)
+            and request.headers.get("origin") == _PLAYGROUND_ORIGIN):
+        if request.method == "OPTIONS":
+            from fastapi.responses import Response as _Response
+            return _Response(
+                status_code=204,
+                headers={"Access-Control-Allow-Origin": _PLAYGROUND_ORIGIN,
+                         "Access-Control-Allow-Methods": "POST, OPTIONS",
+                         "Access-Control-Allow-Headers": "content-type",
+                         "Access-Control-Max-Age": "86400"})
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = _PLAYGROUND_ORIGIN
+        return response
     if (request.method in ("GET", "OPTIONS")
             and any(p.match(request.url.path) for p in _CORS_PATHS)):
         if request.method == "OPTIONS":
@@ -205,7 +232,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.7.0",
+    return {"ok": True, "service": "kinesys", "version": "0.8.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -810,3 +837,109 @@ def get_strategies():
                 for m in strat.get("moves", [])],
         })
     return {"strategies": out}
+
+
+# ---- Conversational builder (Dec 7, 2026) ----
+#
+# POST /builder/chat — the playground's chat panel. Stateless: the
+# client sends the history each time. Draft-only: the endpoint
+# returns a validated playbook draft and never renders or submits
+# anything. The model is negotiated from the harness each turn
+# (never hardcoded); the harness is reached through the ssh tunnel
+# at HARNESS_URL (default http://127.0.0.1:18085 on the box).
+# See pipeline/builder.py for the turn logic (ported from the
+# gigglebitch preset builder).
+
+class BuilderSongLine(BaseModel):
+    n: int
+    text: str = ""
+    start: float = 0
+    end: float = 0
+    duration_s: float = 0
+    words: Any = 0  # int count, or the word list from a payload
+    wps: float = 0
+
+
+class BuilderSong(BaseModel):
+    id: Optional[str] = None
+    title: str = "untitled"
+    lines: list[BuilderSongLine]
+    sections: Optional[list[str]] = None
+
+
+class BuilderMessage(BaseModel):
+    role: str
+    content: str
+
+
+class BuilderChatBody(BaseModel):
+    job_id: Optional[str] = None
+    song: Optional[BuilderSong] = None
+    messages: list[BuilderMessage]
+
+
+@app.post("/builder/chat")
+async def builder_chat(body: BuilderChatBody):
+    """One builder turn: assemble the song context, run the model
+    loop (validate + repair, up to 5 models), return the draft.
+    400 on bad input, 409 when a job's song payload isn't ready,
+    503 when the harness has no model to offer. A turn that tries
+    models but gets no valid draft is a 200 with valid=False — that
+    is a result, not a transport failure."""
+    from builder import (MAX_HISTORY_MESSAGES, MAX_LINES,
+                         MAX_MESSAGE_CHARS, pace_lines,
+                         run_builder_turn)
+    from song_payload import build_song
+
+    messages = body.messages or []
+    if not messages:
+        raise HTTPException(400, "messages must not be empty")
+    history = []
+    for m in messages[-MAX_HISTORY_MESSAGES:]:
+        if m.role not in ("user", "assistant"):
+            raise HTTPException(400, f"bad role {m.role!r}")
+        content = (m.content or "").strip()
+        if not content:
+            raise HTTPException(400, "empty message in history")
+        if len(content) > MAX_MESSAGE_CHARS:
+            raise HTTPException(
+                400, f"message over {MAX_MESSAGE_CHARS} chars")
+        history.append({"role": m.role, "content": content})
+    if history[-1]["role"] != "user":
+        raise HTTPException(400, "last message must be from the user")
+
+    if body.job_id:
+        _job_or_404(body.job_id)
+        try:
+            song, _kind = build_song(
+                body.job_id, os.path.join(JOBS_DIR, body.job_id),
+                SERVICE_BASE)
+        except FileNotFoundError as exc:
+            raise HTTPException(409, str(exc))
+        title = song.get("title") or body.job_id
+        song_id = song.get("id") or f"job:{body.job_id}"
+        pace = pace_lines(song.get("lines", []))
+        sections = None
+    elif body.song is not None:
+        if not body.song.lines:
+            raise HTTPException(400, "song.lines must not be empty")
+        if len(body.song.lines) > MAX_LINES:
+            raise HTTPException(400, f"song over {MAX_LINES} lines")
+        title = body.song.title or "untitled"
+        song_id = body.song.id or title
+        pace = pace_lines([ln.model_dump() for ln in body.song.lines])
+        sections = body.song.sections
+    else:
+        raise HTTPException(400, "job_id or song is required")
+    if not pace:
+        raise HTTPException(400, "song has no lines")
+
+    from dsl import list_system_strategies
+    strategies = list_system_strategies()
+    try:
+        result = await asyncio.to_thread(
+            run_builder_turn, title, song_id, pace, history,
+            _validate_dsl, PRIMS, strategies, sections)
+    except ValueError as exc:
+        raise HTTPException(503, str(exc))
+    return result
