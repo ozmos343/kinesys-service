@@ -204,3 +204,41 @@ flicker render their layer-0 prim definitions, not the real effect.
 - gigglebitch API (:8000) untouched; both systemd services active.
 - local test artefacts (not in the repo): /tmp/kinesys-v2-test/
   (video, timings, alignment, plan, frames).
+
+## builder — apply mode + playbook context + lock (0.8.6, Dec 8, 2026)
+
+Replace is no longer the only mode. The model decides replace vs
+merge itself, from the conversation, and records the decision with
+the `set_apply_mode` tool (`replace` | `merge` | `ask`); the
+response carries `apply_mode` + `apply_mode_source` (`tool`, or
+`default` when the model never called the tool — merge over an
+existing playbook, replace over an empty one). An `ask` turn means
+the model asked a clarifying question instead of drafting (no draft
+that turn, `valid: false` with empty errors). Merge means the
+draft's sections replace the sections they overlap and the rest of
+the playbook stays untouched; a merge draft contains only the
+sections being added or changed. Replace keeps its old meaning: the
+draft is the whole playbook.
+
+The client's current playbook rides along with every turn as
+initial context (`playbook: [{strategy, start_line, end_line}]`,
+1-based) — not a re-fetch tool, because the playbook is locked
+during a builder session and can't change mid-session. The panel
+says which mode applies before the user hits Apply, and while a
+session runs the playbook is not editable by the user (section
+controls disabled, visibly so). The session ends on apply, discard,
+end session, tab switch, or song change; the lock lifts with it.
+
+Verified live Dec 8, 2026 (job `26edebdc049c`, dj-guest 0–30s):
+"give the opening lines a slow fade" (empty playbook) -> valid,
+`replace` via the tool; "add a build to the last line" (playbook
+lines 1..4 `line fade`) -> valid, `merge` via the tool, draft only
+the new section (lines 75..75); "make it dreamy" over lines 1..10
+-> `ask` via the tool, reply asks replace-vs-merge, no draft;
+answering "layer it onto what I have" -> valid, `merge`
+(default — the model narrated recording the mode instead of
+calling the tool that turn; the fallback agreed). Fractional
+stretch (`stretch 1/2`) still validates. Health 0.8.6, queue 0;
+gigglebitch root 200. Playground: `ff1b34f` in
+`~/workspace/vercel-apps/kinesys/` (live bundle carries the lock +
+merge copy).
