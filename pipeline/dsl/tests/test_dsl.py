@@ -661,6 +661,23 @@ class TestBuildDirective(unittest.TestCase):
         self.assertEqual(build["target"], {"line": 3, "words": [2, 5]})
         self.assertEqual(build["shape"], "row")
 
+    def test_build_column_shape_compiles(self):
+        # column is a supported build shape: a single column of
+        # lyric-line rows (same slot layout as square/grid/row).
+        plan = self._playbook(
+            '  section verse, lines 61..68 {\n'
+            '    build lines 61..64 as column, persist section {\n'
+            '      position: (0px, 160px) -> (0px, 0px), 0.2s fixed, '
+            'ease-out-quad\n'
+            '    }\n'
+            '  }\n'
+        )
+        build = plan["sections"][0]["directives"][0]
+        self.assertEqual(build["shape"], "column")
+        self.assertEqual(build["persist"], "section")
+        self.assertEqual(build["target"], {"lines": [61, 64]})
+        self.assertEqual(len(build["moves"]), 1)
+
     def test_build_unknown_shape_is_an_error(self):
         with self.assertRaises(DSLError) as ctx:
             self._playbook(

@@ -73,9 +73,11 @@ Composition rules (decisions taken here, flagged in the test record):
   - words in no section, and sections with no staging at all, fall
     back to the default fly-in/scale driver (render_service.py's
     time model), so every word is staged.
-  - build shapes square/grid/row are slot layouts (rows of <=4 lyric
-    lines, bricks land in sung order); arc/column are errors naming
-    the unsupported shape. layout ``pun`` is an error (it needs an
+  - build shapes square/grid/row/column are slot layouts (a single
+    column of lyric-line rows, <=4 rows per chunk, bricks land in
+    sung order — the four shapes share this slot layout; the build
+    block's prims carry the landing, e.g. slide-from-left vs
+    rise-from-below); arc is an error naming the unsupported shape. layout ``pun`` is an error (it needs an
     asset). create ``svg``/``formula`` units are errors; create
     ``dust``/``ring`` use kinetic.py's spawn helpers with the block's
     moves layered on top.
@@ -111,8 +113,12 @@ Coverage matrix (v0.2 feature -> status):
   rotation pivot (external)                     APPROXIMATION (chord)
   create text / dust / ring                     implemented
   create svg / formula                          ERROR
-  build square / grid / row                     implemented
-  build arc / column                            ERROR
+  build square / grid / row / column           implemented (one
+                                                column of line rows;
+                                                prims carry the
+                                                landing)
+  build arc                                     ERROR (no arc geometry
+                                                in the slot layout)
   build persist section / song / phrase         implemented
   layout line / center-stack / structure        implemented
   layout pun                                    ERROR (needs asset)
@@ -1250,10 +1256,10 @@ def apply_build(ctx, build, scope_words, scope_lines, section_end,
     """A build directive: words land as bricks in the shape's slot
     layout and persist per the persist scope."""
     shape = build.get("shape", "square")
-    if shape in ("arc", "column"):
+    if shape == "arc":
         raise RenderPlanError(
             f"build shape {shape!r} is not supported — this renderer "
-            "builds square/grid/row slot layouts only")
+            "builds square/grid/row/column slot layouts only")
     persist = build.get("persist", "section")
     target = build.get("target") or {}
     if "lines" in target:
