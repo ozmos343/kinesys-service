@@ -63,7 +63,8 @@ import time
 import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import (FileResponse, HTMLResponse, Response,
+                              StreamingResponse)
 from pydantic import BaseModel
 from typing import Any, Optional
 
@@ -78,7 +79,7 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.8.8")
+app = FastAPI(title="kinesys service", version="0.8.9")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
@@ -89,7 +90,9 @@ app = FastAPI(title="kinesys service", version="0.8.8")
 import re as _re
 _CORS_PATHS = (_re.compile(r"^/jobs/[^/]+$"),
                _re.compile(r"^/jobs/[^/]+/song$"),
-               _re.compile(r"^/jobs/[^/]+/audio$"))
+               _re.compile(r"^/jobs/[^/]+/audio$"),
+               _re.compile(r"^/jobs/[^/]+/log$"),
+               _re.compile(r"^/jobs/[^/]+/log/stream$"))
 
 # The builder chat is a cross-origin write, not a read: the
 # playground POSTs to it, so the preflight and the response carry
@@ -242,7 +245,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.8.8",
+    return {"ok": True, "service": "kinesys", "version": "0.8.9",
             "queue": worker._job_queue.qsize()}
 
 
@@ -743,6 +746,142 @@ def get_alignment(job_id: str):
 def get_plan(job_id: str):
     return FileResponse(_job_file(job_id, "plan.json"),
                         media_type="application/json")
+
+
+# ---- Live log (Dec 8, 2026, 0.8.9) ----
+#
+# A job's log.txt is the running record of what the render is
+# doing — every pipeline step's stdout/stderr lands there, and the
+# render loop prints progress lines with flush=True. Two ways to
+# read it while the job runs:
+#   GET /jobs/{id}/log         the text so far (dumb-client half:
+#                              curl it, or open it with JS off, and
+#                              it grows as the job runs)
+#   GET /jobs/{job_id}/log/stream   SSE: replay every line so far
+#                              (id = 1-based line number), then tail
+#                              the file and emit each new line as it
+#                              lands. A reconnect sends Last-Event-ID
+#                              (header or ?last_event_id=) and replays
+#                              only from the next line — no loss, no
+#                              full duplication. When the job reaches
+#                              a terminal state the stream drains the
+#                              last lines, emits a `done` event with
+#                              the final status, and closes, so the
+#                              client knows the log is complete.
+# Same shape as GET /events (15s : ping heartbeat, no buffering):
+# the Caddy :8001 block must not buffer this route either
+# (flush_interval -1, same as /events). CORS follows the sibling
+# job GETs (see _CORS_PATHS) — GET + OPTIONS, never a
+# cross-origin write.
+
+@app.get("/jobs/{job_id}/log")
+def get_job_log(job_id: str):
+    """The job's log.txt so far, as plain text. 404 for an unknown
+    job; the file exists from job creation, so an empty body only
+    means nothing has been logged yet."""
+    _job_or_404(job_id)
+    path = os.path.join(JOBS_DIR, job_id, "log.txt")
+    try:
+        with open(path, "rb") as f:
+            content = f.read()
+    except OSError:
+        content = b""
+    return Response(content=content,
+                    media_type="text/plain; charset=utf-8")
+
+
+@app.get("/jobs/{job_id}/log/stream")
+async def stream_job_log(request: Request, job_id: str,
+                         last_event_id: int = 0):
+    """Stream a job's log.txt live as SSE (see the module note
+    above). The cursor is the 1-based line number; the client
+    reconnects with Last-Event-ID and gets only what it missed."""
+    _job_or_404(job_id)
+    header_id = request.headers.get("last-event-id")
+    if header_id is not None:
+        try:
+            last_event_id = int(header_id)
+        except ValueError:
+            pass
+    log_path = os.path.join(JOBS_DIR, job_id, "log.txt")
+
+    async def gen():
+        emitted = 0    # lines emitted so far (== last id sent)
+        offset = 0     # bytes read so far
+        partial = b""  # bytes of an unterminated final line, held
+        heartbeat_at = time.time()
+
+        def drain_new():
+            """Bytes appended since offset, as newly completed
+            lines (each without its newline). A trailing fragment
+            with no newline yet stays in `partial` until it
+            completes — the classic tail -f rule, so a client never
+            sees half a line."""
+            nonlocal offset, partial
+            try:
+                with open(log_path, "rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+            except OSError:
+                return []
+            if not chunk:
+                return []
+            offset += len(chunk)
+            data = partial + chunk
+            parts = data.split(b"\n")
+            partial = parts.pop()
+            return [p.decode("utf-8", errors="replace").rstrip("\r")
+                    for p in parts]
+
+        # Replay: every complete line so far, from after the cursor.
+        try:
+            with open(log_path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            raw = b""
+        offset = len(raw)
+        parts = raw.split(b"\n")
+        partial = parts.pop()
+        lines = [p.decode("utf-8", errors="replace").rstrip("\r")
+                 for p in parts]
+        for i, line in enumerate(lines, start=1):
+            if i <= last_event_id:
+                continue
+            yield f"id: {i}\ndata: {line}\n\n"
+            emitted = i
+        # The cursor also covers lines the client already has:
+        # never re-number a line it holds.
+        emitted = max(emitted, min(last_event_id, len(lines)))
+        try:
+            while True:
+                for line in drain_new():
+                    emitted += 1
+                    yield f"id: {emitted}\ndata: {line}\n\n"
+                st = worker.read_status(job_id)
+                if st and st.get("status") in ("done", "failed"):
+                    # The worker writes the status, then the final
+                    # log line ("=== job done ===") — give it a
+                    # moment, drain once more, then close.
+                    await asyncio.sleep(1)
+                    for line in drain_new():
+                        emitted += 1
+                        yield f"id: {emitted}\ndata: {line}\n\n"
+                    yield ("event: done\n" +
+                           "data: " + json.dumps(
+                               {"status": st.get("status")}) + "\n\n")
+                    return
+                if time.time() - heartbeat_at >= 15:
+                    yield ": ping\n\n"
+                    heartbeat_at = time.time()
+                await asyncio.sleep(0.5)
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache",
+                 "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
 
 
 class ValidateBody(BaseModel):

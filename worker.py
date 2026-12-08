@@ -94,8 +94,17 @@ def _run_step(job_id, status, stage, cmd):
     _write_status(job_id, status)
     _log(job_id, f"\n=== {stage}: {' '.join(cmd)} ===\n")
     t0 = time.time()
+    # Unbuffered child stdout: a Python child writing to a file
+    # buffers stdout (8KB blocks), so staging lines would only
+    # reach log.txt in bursts or at exit — the live tail would see
+    # nothing until the step finished. PYTHONUNBUFFERED makes every
+    # print land in the file as it happens, which is what the live
+    # log stream (GET /jobs/{id}/log/stream, 0.8.9) reads.
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
     with open(os.path.join(_job_dir(job_id), "log.txt"), "ab") as logf:
-        proc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT)
+        proc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                              env=env)
     dt = round(time.time() - t0, 1)
     status["stages"][stage]["finished"] = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
