@@ -117,3 +117,14 @@ kinesys-service/
   holds), job retry after restart, retention/cleanup policy.
 ```
 
+
+## box notes (ec2, not in this repo)
+
+- **needrestart pin (2026-12-08):** `kinesys.service` is blacklisted from
+  auto-restart in `/etc/needrestart/needrestart.conf`
+  (`qr(^kinesys) => 0` in `$nrconf{override_rc}`, backup at
+  `needrestart.conf.bak-2026-12-08`). why: unattended-upgrades at
+  06:11 utc dec 8 restarted the service mid-render and killed job
+  7ad712f23e66 38.8s in. with the pin, library upgrades no longer
+  restart kinesys — it restarts on the next deploy instead. if the
+  box is ever rebuilt, re-apply this pin.
