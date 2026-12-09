@@ -254,6 +254,16 @@ def build_display_words(whisper_words, events):
             idxs = list(range(t_idx, t_idx + n))
             t_idx += n
             matched = [(j, tok_map[j]) for j in idxs if j in tok_map]
+            # (0.9.2) an anchor is only usable if its whisper span
+            # overlaps this line's event span. difflib matches
+            # globally, so a repeated word (e.g. "the") can anchor
+            # to a token from another chorus; that anchor time is
+            # meaningless here and the interpolation then spills
+            # the line's words past its own end. dropped anchors
+            # fall back to even spread inside the span.
+            matched = [(j, b) for j, b in matched
+                       if w_times[b][1] >= ev["start"]
+                       and w_times[b][0] <= ev["end"]]
             if matched:
                 s = min(w_times[b][0] for _, b in matched)
                 e = max(w_times[b][1] for _, b in matched)
@@ -304,9 +314,14 @@ def build_display_words(whisper_words, events):
             pw["end"] = max(pw["start"] + 0.05, min(pw["end"], ev["end"]))
         for k in range(1, len(per_word)):
             if per_word[k]["start"] < per_word[k - 1]["end"]:
-                per_word[k]["start"] = per_word[k - 1]["end"]
-                per_word[k]["end"] = max(per_word[k]["end"],
-                                          per_word[k]["start"] + 0.05)
+                # (0.9.2) never push a word past its own line end:
+                # a start at/after the next line's first word makes
+                # the renderer fade it out before it ever appears.
+                per_word[k]["start"] = min(per_word[k - 1]["end"],
+                                            ev["end"] - 0.05)
+                per_word[k]["end"] = min(max(per_word[k]["end"],
+                                              per_word[k]["start"] + 0.05),
+                                         ev["end"])
         for pw in per_word:
             pw.pop("_anchor")
             words_out.append(pw)
