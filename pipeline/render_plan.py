@@ -2173,6 +2173,26 @@ def finalize_elements(ctx):
             el.base_opacity = float(first_op.v0)
         elif getattr(el, "_is_letter", False):
             el.base_opacity = 1.0
+        # (0.9.7) the exit fade starts from the opacity the element
+        # actually has when the fade begins, not from 1.0: an outro
+        # line capped at 0.7 used to flash to full brightness for
+        # its 0.12s fade-out (frame-verified in take 44 v3: L63
+        # jumps to 1.45x settled at its exit), and a parked line at
+        # opacity 0 flashed too, harmless off-screen. rewrite the
+        # fade's v0 from the other opacity tweens at the fade's
+        # start; an element with no other opacity tween stays 1.0.
+        for tw in el.tweens:
+            if not getattr(tw, "_is_exit_fade", False):
+                continue
+            others = [o for o in el.tweens
+                      if o.attr == "opacity" and o is not tw]
+            best = None
+            for o in others:
+                if o.t0 <= tw.t0 and (best is None
+                                      or o.t0 >= best.t0):
+                    best = o
+            tw.v0 = float(best.value_at(tw.t0)) if best is not None \
+                else float(el.base_opacity)
         last_end = max(tw.t0 + tw.duration for tw in el.tweens)
         if last_end > el.exit:
             el.exit = last_end

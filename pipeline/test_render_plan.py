@@ -124,6 +124,34 @@ class TestSplit(unittest.TestCase):
             # one element covers the word — no line + word pair.
             self.assertEqual(len(ctx.word_elements[wi]), 1)
 
+    def test_exit_fade_starts_from_the_capped_opacity(self):
+        # (0.9.7) an outro line capped at 0.7 used to flash to full
+        # brightness for its 0.12s exit fade: the fade tween started
+        # at 1.0 whatever the element's opacity was. the fade must
+        # start at the opacity the element actually has (0.7 here),
+        # and the element must never exceed its cap on screen.
+        stretch_cap = {"kind": "prim", "attribute": "opacity",
+                       "target": {"kind": "line"}, "from": 0,
+                       "to": 0.7, "duration": {"mode": "stretch"},
+                       "easing": "ease_out_quad", "hold": 0,
+                       "stagger": None}
+        plan = self._plan([self._section("s", [1, 1], [stretch_cap])])
+        ctx = self._ctx(plan)
+        el = ctx.by_key[("line", 1)]
+        fades = [tw for tw in el.tweens
+                 if getattr(tw, "_is_exit_fade", False)]
+        self.assertEqual(len(fades), 1)
+        self.assertAlmostEqual(fades[0].v0, 0.7, places=3)
+        # no flash anywhere in the element's window.
+        t = el.enter
+        peak = 0.0
+        while t < el.exit:
+            st = el.state_at(t)
+            if st is not None:
+                peak = max(peak, st["opacity"])
+            t += 0.01
+        self.assertLessEqual(peak, 0.71)
+
     def test_line_prim_after_word_prim_distributes(self):
         # word prims first, line prim second: the line prim
         # distributes to the word elements, no line element built.
