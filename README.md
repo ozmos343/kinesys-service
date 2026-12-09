@@ -96,8 +96,50 @@ kinesys-service/
 ## deploy
 
 ```bash
-./deploy.sh   # from the VM; needs ~/.ssh/bouncer-aws.pem + the awscli venv
+./deploy.sh   # from the VM; box, key and awscli default to the live
+              # values in deploy.sh — override with env or
+              # ~/.config/kinesys/deploy.env (see configuration)
 ```
+
+## configuration
+
+every value that ties the service to one specific host, box, or
+account is a user config var, not a hardcoded literal — so a fork
+can point it at its own domain / box / thing. pattern
+(wake-trigger): **env var > config file > default**, and every
+default is the exact value that works today, so a fresh clone runs
+with nothing set.
+
+- server config file: `~/.config/kinesys/config.json` — keys
+  `playground_origin`, `composer_base`, `service_base`. a bad or
+  missing file just falls through to the default.
+- deploy config file: `~/.config/kinesys/deploy.env` (or
+  `$KINESYS_CONFIG`) — plain shell assignments
+  (`KINESYS_BOX=ubuntu@1.2.3.4`, …).
+
+| variable | default | what it does | read by |
+|---|---|---|---|
+| `KINESYS_PLAYGROUND_ORIGIN` | `https://kinesys.casuconsulto.click` | cors origin for the builder chat + the upload/render writes; the composer base derives from it | `server.py` |
+| `KINESYS_COMPOSER_BASE` | `<playground origin>/playground` | "open in composer" link — job timeline + the upload page's post-upload redirect. set only when the composer lives somewhere other than the playground | `server.py` |
+| `KINESYS_SERVICE_BASE` | `https://api.casuconsulto.click:8001` | public base this service tells clients about (song payload urls). must agree with `KINESYS_BASE` below | `server.py`, `deploy.sh` (smoke test) |
+| `KINESYS_DATA_DIR` | `<repo>/data` | job dirs + transcription cache db | `server.py`, `worker.py`, `pipeline/` |
+| `KINESYS_BASE` | `https://api.casuconsulto.click:8001` | service base as the align subscriber sees it. must agree with `KINESYS_SERVICE_BASE` | `pipeline/align_subscriber.py` |
+| `KINESYS_ALIGN_STATE` | `<repo>/data/align-subscriber-state.json` | subscriber resume state | `pipeline/align_subscriber.py` |
+| `WHISPERX_PY` | `/home/hatch/workspace/venvs/whisperx/bin/python` | python with whisperx for the align step | `pipeline/align_subscriber.py` |
+| `ALIGN_SCRIPT` | `pipeline/align_whisperx.py` | align script the subscriber runs | `pipeline/align_subscriber.py` |
+| `HARNESS_URL` | `http://127.0.0.1:18085` | inference harness — model negotiation for the builder | `pipeline/builder.py` |
+| `GROQ_API_KEY` | *(none)* | groq key for fast transcription; without it the worker falls back to local faster-whisper. on the box it lives in `/home/ubuntu/kinesys/.env` (see `kinesys.service`) — never in the repo | `pipeline/groq_transcribe.py` |
+| `GROQ_MODEL` | `whisper-large-v3-turbo` | groq transcription model | `pipeline/groq_transcribe.py` |
+| `GROQ_MAX_AUDIO_BYTES` | 25 MiB | groq upload cap | `pipeline/groq_transcribe.py` |
+| `KINESYS_BOX` | `ubuntu@54.204.96.124` | deploy target, user@host | `deploy.sh` |
+| `KINESYS_SG_ID` | `sg-06f9d6775c316b7a8` | aws security group opened on port 8001 | `deploy.sh` |
+| `KINESYS_SSH_KEY` | `/home/hatch/.ssh/bouncer-aws.pem` | ssh key for rsync/ssh to the box | `deploy.sh` |
+| `KINESYS_AWSCLI` | `/home/hatch/workspace/venvs/awscli/bin/aws` | awscli for the security-group step | `deploy.sh` |
+| `KINESYS_CONFIG` | `~/.config/kinesys/deploy.env` | deploy.sh config file path | `deploy.sh` |
+
+`kinesys.service` needs no vars for this: it already sets
+`KINESYS_DATA_DIR` and reads the optional `.env` file for
+`GROQ_API_KEY`.
 
 ## limits (0.9.0, honest)
 
