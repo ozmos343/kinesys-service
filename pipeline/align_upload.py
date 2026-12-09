@@ -30,7 +30,6 @@ import json
 import re
 import sys
 from collections import Counter
-from difflib import SequenceMatcher
 
 
 def load_lines(path):
@@ -107,12 +106,38 @@ def main():
             w_tokens.append(t)
             w_times.append((wd["start"], wd["end"]))
 
-    sm = SequenceMatcher(a=lyr_tokens, b=w_tokens, autojunk=False)
-    blocks = sm.get_matching_blocks()
+    # LCS pairing (exact dynamic programming) instead of difflib
+    # (0.9.1, Dec 9, 2026): difflib's greedy longest-block matching
+    # mis-anchors repeated lines when Groq systematically mishears a
+    # word — dj - stupid people take 28's chorus variation heard
+    # "Hate" as "They", and lines 52-54 anchored 4-9s late. LCS
+    # maximises total matched tokens globally, in order, so the
+    # repeated hook anchors where it is sung. Same pairing method
+    # the WhisperX align path already uses (it pairs all tokens
+    # where difflib paired 405/576 on repetitive lyrics).
+    # Cost: one n*m DP table (~340k ints for a 70-line sheet, ~0.3s).
+    n, m = len(lyr_tokens), len(w_tokens)
+    table = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        ai = lyr_tokens[i - 1]
+        row = table[i]
+        prow = table[i - 1]
+        for j in range(1, m + 1):
+            if ai == w_tokens[j - 1]:
+                row[j] = prow[j - 1] + 1
+            else:
+                row[j] = prow[j] if prow[j] >= row[j - 1] else row[j - 1]
     tok_map = {}
-    for a0, b0, size in blocks:
-        for k in range(size):
-            tok_map[a0 + k] = b0 + k
+    i, j = n, m
+    while i > 0 and j > 0:
+        if lyr_tokens[i - 1] == w_tokens[j - 1]:
+            tok_map[i - 1] = j - 1
+            i -= 1
+            j -= 1
+        elif table[i - 1][j] >= table[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
 
     events = []
     for i, ln in enumerate(lines):
