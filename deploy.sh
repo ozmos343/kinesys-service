@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Deploy the kinesys service to the EC2 box. Run from the VM.
 #   ./deploy.sh
+# Config: KINESYS_BOX, KINESYS_SG_ID, KINESYS_SSH_KEY, KINESYS_AWSCLI
+# (and KINESYS_SERVICE_BASE for the smoke test) — env, else
+# ~/.config/kinesys/deploy.env (or $KINESYS_CONFIG), else the
+# defaults below. No vars needed for the live box.
 # Steps: rsync code -> apt deps (ffmpeg, fonts) -> venv + pip deps ->
 # 2GB swapfile (the t3.micro has 909Mi RAM and whisper small needs it)
 # -> warm the whisper model download -> systemd install/restart ->
@@ -9,11 +13,28 @@
 # kinesys Vercel site.
 set -euo pipefail
 
-BOX=ubuntu@54.204.96.124
-KEY=/home/hatch/.ssh/bouncer-aws.pem
+# Deploy config, wake-trigger pattern: env > config file > default.
+# The config file is ~/.config/kinesys/deploy.env (or $KINESYS_CONFIG),
+# plain shell assignments, e.g. KINESYS_BOX=ubuntu@1.2.3.4
+# Env vars set before calling this script win over the file; the file
+# wins over the defaults below, which are the values that work today.
+# KINESYS_SERVICE_BASE is also read here, for the smoke test at the
+# end — it must agree with the service's own SERVICE_BASE.
+_CONFIG_FILE="${KINESYS_CONFIG:-$HOME/.config/kinesys/deploy.env}"
+_env_box=${KINESYS_BOX:-} _env_sg=${KINESYS_SG_ID:-}
+_env_key=${KINESYS_SSH_KEY:-} _env_awscli=${KINESYS_AWSCLI:-}
+_env_service_base=${KINESYS_SERVICE_BASE:-}
+if [ -f "$_CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$_CONFIG_FILE"
+fi
+BOX=${_env_box:-${KINESYS_BOX:-ubuntu@54.204.96.124}}
+SG=${_env_sg:-${KINESYS_SG_ID:-sg-06f9d6775c316b7a8}}
+KEY=${_env_key:-${KINESYS_SSH_KEY:-/home/hatch/.ssh/bouncer-aws.pem}}
+AWSCLI=${_env_awscli:-${KINESYS_AWSCLI:-/home/hatch/workspace/venvs/awscli/bin/aws}}
+SERVICE_BASE=${_env_service_base:-${KINESYS_SERVICE_BASE:-https://api.casuconsulto.click:8001}}
 REMOTE=/home/ubuntu/kinesys
-SG=sg-06f9d6775c316b7a8
-AWSCLI=/home/hatch/workspace/venvs/awscli/bin/aws
+unset _CONFIG_FILE _env_box _env_sg _env_key _env_awscli _env_service_base
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 echo "== rsync code =="
@@ -70,6 +91,6 @@ fi
 echo "== smoke test =="
 # :8001 is TLS-only now (Caddy on api.casuconsulto.click:8001 ->
 # 127.0.0.1:8002); the old http://<ip>:8001/health is dead.
-curl -s https://api.casuconsulto.click:8001/health; echo
-curl -s -o /dev/null -w "upload page: %{http_code}\n" https://api.casuconsulto.click:8001/
-echo "deploy done: https://api.casuconsulto.click:8001/"
+curl -s "$SERVICE_BASE/health"; echo
+curl -s -o /dev/null -w "upload page: %{http_code}\n" "$SERVICE_BASE/"
+echo "deploy done: $SERVICE_BASE/"
