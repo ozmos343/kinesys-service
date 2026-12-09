@@ -1,7 +1,10 @@
 # kinesys service — upload a track, get a lyric video back
 
-Slice 1 (Dec 7, 2026): one user, one track, end to end. No login
-(Discord OAuth is a later slice), no community features.
+Slice 1 (Dec 7, 2026) + manual render (Dec 8, 2026, 0.9.0): one
+user, one track, end to end. No login (Discord OAuth is a later
+slice), no community features. Uploading prepares the job
+(transcribe -> align -> stage); nothing renders until the
+playground's render button calls POST /jobs/{id}/render.
 
 ## shape decision
 
@@ -29,7 +32,8 @@ the alternatives:
 |---|---|---|
 | GET | `/` | upload page (drag-and-drop + picker) |
 | GET | `/health` | `{"ok": true, ...}` |
-| POST | `/jobs` | multipart: `audio` (required), `lyrics` (required), `play` (.play, optional), `strat` (.strat, optional), `title` (optional) -> 202 `{"job_id", "status": "queued"}` |
+| POST | `/jobs` | multipart: `audio` (required), `lyrics` (optional but strongly recommended), `play` (.play, optional), `strat` (.strat, optional), `title` (optional) -> 202 `{"job_id", "status": "queued"}`. No lyrics means the lyric lines are built from whisper's own transcription, marked `auto_transcribed` (unreliable — the upload page warns up front). |
+| POST | `/jobs/{id}/render` | `{playbook_dsl?, strategies?}` -> 202. Manual render: the job must be `ready_to_render` (or `done`, for a re-render). Strategies are `[{name, dsl}]`, compiled here, workspace-first at render time. No playbook means the staged plan renders. |
 | GET | `/jobs` | list of jobs |
 | GET | `/jobs/{id}` | status (stage, counts, plan, error) |
 | GET | `/jobs/{id}/video` | finished mp4 (409 until done) |
@@ -54,10 +58,13 @@ the alternatives:
    (75 lines, 74 matched / 1 interp, zero diffs).
 3. **stage** — if a `.play`/`.strat` was uploaded, the DSL v0.1
    compiler (`pipeline/dsl/`, verbatim) compiles it to v2 plan JSON
-   and stores it. **Slice 1 renders the default fly-in/scale driver
-   either way** — no Python renderer consumes v2 plan JSON yet, so
-   rendering from a compiled plan is the next slice. The job status
-   says so plainly.
+   and stores it. **The job then rests in `ready_to_render`** —
+   nothing renders until POST /jobs/{id}/render arrives with the
+   playground's playbook (or a re-render request). A render with a
+   playbook renders through `render_plan.py` with the playground's
+   strategies workspace-first; a render with no playbook renders
+   the staged plan (default fly-in/scale driver, or the uploaded
+   .play/.strat).
 4. **render** — `pipeline/render_service.py`: generic version of the
    proven `render_flyin_scale.py` (demo_song, 9/9 frame checks):
    center-stack fly-in + scale tween, one word at a time, 0.3s fixed
@@ -92,17 +99,20 @@ kinesys-service/
 ./deploy.sh   # from the VM; needs ~/.ssh/bouncer-aws.pem + the awscli venv
 ```
 
-## limits (slice 1, honest)
+## limits (0.9.0, honest)
 
-- http only, no TLS; the box IP is the URL.
+- https via Caddy on api.casuconsulto.click:8001; the box IP URL is dead.
 - one job at a time; a 4.5-minute track takes ~10–20 minutes wall
-  clock (transcribe + 24fps render on 2 vCPU).
+  clock (transcribe + 24fps render on 2 vCPU) — but prepare and
+  render are separate now, so the wait splits across the two steps.
 - audio cap 100MB; mp3/wav/m4a/flac/ogg/aac/opus.
-- default fly-in/scale render only — a compiled `.play`/`.strat`
-  is validated + stored, not rendered from yet.
+- lyrics optional: no sheet means whisper's auto-transcription is
+  the lyric lines, marked unreliable.
 - no auth, no per-user anything: anyone with the URL can submit
   and list jobs. Discord OAuth is the next slice.
-- jobs are not retried after a restart (marked failed, resubmit).
+- jobs are not retried after a restart (marked failed, resubmit) —
+  except `ready_to_render` jobs, which rest through a restart and
+  can still be rendered.
 ```
 
 ## next slice (not this one)
