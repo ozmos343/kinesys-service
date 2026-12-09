@@ -380,7 +380,16 @@ class Ctx:
         return (self.words[idxs[0]]["start"], self.words[idxs[-1]]["end"])
 
     def register(self, word_idx, element):
-        self.elements.append(element)
+        # (0.9.4) the render list holds each element ONCE. a line
+        # element is registered once per word in its line, and the
+        # old code appended it to ctx.elements every time — so a
+        # 6-word line was drawn 6 times, compounding its opacity
+        # N-fold (1 - (1-op)^N): a 0.75 outro line rendered at ~1.0,
+        # a 0.12 fade-in at ~0.54. word_elements still maps every
+        # word to the element (that mapping is per-word by design);
+        # only the draw list dedupes.
+        if element not in self.elements:
+            self.elements.append(element)
         if word_idx is not None:
             self.word_elements.setdefault(word_idx, []).append(element)
 
