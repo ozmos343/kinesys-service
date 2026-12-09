@@ -271,7 +271,7 @@ $('form').addEventListener('submit', async e => {
     // the refined timings all land while you're already in there,
     // and the video renders only when you hit render video.
     window.location.href =
-      'https://kinesys.casuconsulto.click/playground?job=' +
+      '__KINESYS_COMPOSER_BASE__?job=' +
       encodeURIComponent(j.job_id);
   } catch (err) {
     $('status').style.display = 'block';

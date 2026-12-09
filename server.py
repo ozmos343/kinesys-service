@@ -92,6 +92,36 @@ DATA_DIR = os.environ.get("KINESYS_DATA_DIR",
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 STATIC_DIR = os.path.join(HERE, "static")
 
+# Config, wake-trigger pattern: env > config file > default.
+# The config file is ~/.config/kinesys/config.json, e.g.
+#   {"playground_origin": "https://kinesys.example.com",
+#    "composer_base": "https://kinesys.example.com/playground",
+#    "service_base": "https://api.example.com:8001"}
+# A bad or missing file just falls through to the default, so a
+# fresh clone runs with no vars set and no file present.
+_CONFIG_FILE = "~/.config/kinesys/config.json"
+
+
+def _setting(env_name, config_key, default):
+    """One user-config value: env var first, then the config file,
+    then the default (the value that works today). Trailing slashes
+    are stripped so derived urls never double up."""
+    value = os.environ.get(env_name, "").strip()
+    if value:
+        return value.rstrip("/")
+    try:
+        path = os.path.expanduser(_CONFIG_FILE)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                value = str(cfg.get(config_key, "") or "").strip()
+                if value:
+                    return value.rstrip("/")
+    except Exception:
+        pass
+    return default
+
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
@@ -123,7 +153,12 @@ _CORS_WRITE_PATHS = (_re.compile(r"^/jobs$"),
 # Any other origin gets no CORS headers (a browser blocks the
 # call); curl still works, same as unauthenticated POST /jobs.
 _BUILDER_PATH = _re.compile(r"^/builder/chat$")
-_PLAYGROUND_ORIGIN = "https://kinesys.casuconsulto.click"
+# The playground's origin: the CORS origin for the builder chat
+# and the upload/render writes. KINESYS_PLAYGROUND_ORIGIN env,
+# else the config file, else the live playground.
+_PLAYGROUND_ORIGIN = _setting(
+    "KINESYS_PLAYGROUND_ORIGIN", "playground_origin",
+    "https://kinesys.casuconsulto.click")
 
 
 @app.middleware("http")
@@ -162,8 +197,20 @@ async def _cors_playground_reads(request, call_next):
 
 # Where "open in composer" goes: the playground playbook with this
 # job loaded (?job=<id> fetches the song payload from this service).
-COMPOSER_BASE = "https://kinesys.casuconsulto.click/playground"
-SERVICE_BASE = "https://api.casuconsulto.click:8001"
+# Two vars, not one KINESYS_PUBLIC_BASE: the composer and the
+# service live on different hosts (kinesys.casuconsulto.click vs
+# api.casuconsulto.click:8001), so one base cannot derive both.
+# COMPOSER_BASE defaults to the playground origin + /playground and
+# follows KINESYS_PLAYGROUND_ORIGIN; set KINESYS_COMPOSER_BASE only
+# when the composer lives somewhere else. SERVICE_BASE is the public
+# base this service tells clients about (song payload urls); it must
+# agree with the subscriber's KINESYS_BASE in pipeline/.
+COMPOSER_BASE = _setting(
+    "KINESYS_COMPOSER_BASE", "composer_base",
+    _PLAYGROUND_ORIGIN + "/playground")
+SERVICE_BASE = _setting(
+    "KINESYS_SERVICE_BASE", "service_base",
+    "https://api.casuconsulto.click:8001")
 
 # The 10 layer-0 prims (design doc layer 0): one entry each with the
 # attribute's meaning, unit, range, default, and DSL syntax. This is
@@ -451,8 +498,12 @@ def post_cache_aligned(audio_sha256: str, prompt_sha256: str,
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    # The upload page redirects to the composer after a successful
+    # upload, so the composer base is substituted in from the same
+    # setting — the page never carries its own hardcoded copy.
     with open(os.path.join(STATIC_DIR, "index.html")) as f:
-        return f.read()
+        return f.read().replace("__KINESYS_COMPOSER_BASE__",
+                                COMPOSER_BASE)
 
 
 @app.get("/jobs")
