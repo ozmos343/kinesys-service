@@ -1193,5 +1193,125 @@ class TestFractionalStretch(unittest.TestCase):
         self.assertEqual(plan["moves"][0]["stagger"], 0.5)
 
 
+class TestVoices(unittest.TestCase):
+    # (0.9.5) `voices { name: color, ... }` on a playbook and
+    # `, voice <name>` on a section header: who delivers the section,
+    # and what color the renderer draws them in.
+
+    def _playbook(self, body):
+        return compile_source(
+            'playbook "p" for song demo_song {\n' + body + "\n}\n",
+            filename="p.play",
+        )
+
+    def test_voices_block_and_section_voice(self):
+        plan = self._playbook(
+            '  voices {\n'
+            '    dj: #00ff66,\n'
+            '    oz: #ff00c8\n'
+            '  }\n'
+            '  section verse-1a, lines 2..4, voice dj {\n'
+            '    phrase per line\n'
+            '    use "@system/line fade"\n'
+            '  }\n'
+            '  section verse-3, lines 5..6, voice oz {\n'
+            '    phrase per line\n'
+            '    on line { opacity: 0 -> 1, stretch }\n'
+            '  }\n'
+        )
+        self.assertEqual(plan["voices"], {"dj": "#00ff66", "oz": "#ff00c8"})
+        self.assertEqual(plan["sections"][0]["voice"], "dj")
+        self.assertEqual(plan["sections"][1]["voice"], "oz")
+
+    def test_voice_on_time_only_section(self):
+        plan = self._playbook(
+            '  voices { dj: #00ff66 }\n'
+            '  section intro, from 0:00 to 0:18, voice dj {\n'
+            '    create titleswell as text "hi", lifetime 18s {\n'
+            '      opacity: 0 -> 1, 6s fixed\n'
+            '    }\n'
+            '  }\n'
+        )
+        section = plan["sections"][0]
+        self.assertIsNone(section["range"])
+        self.assertEqual(section["voice"], "dj")
+
+    def test_voice_after_range_and_time(self):
+        plan = self._playbook(
+            '  voices { dj: #00ff66 }\n'
+            '  section intro, lines 1..4, from 0:00 to 0:24, voice dj {\n'
+            '    use "line fade"\n'
+            '  }\n'
+        )
+        section = plan["sections"][0]
+        self.assertEqual(section["range"], {"lines": [1, 4]})
+        self.assertEqual(section["time"], {"start": 0, "end": 24})
+        self.assertEqual(section["voice"], "dj")
+
+    def test_section_without_voice_has_no_voice_key(self):
+        # additive: existing playbooks compile byte-identical.
+        plan = self._playbook(
+            '  section verse-1a, lines 2..4 {\n'
+            '    phrase per line\n'
+            '    use "@system/line fade"\n'
+            '  }\n'
+        )
+        self.assertNotIn("voices", plan)
+        self.assertNotIn("voice", plan["sections"][0])
+
+    def test_named_color_in_voices_block(self):
+        plan = self._playbook(
+            '  voices { dj: green, oz: pink }\n'
+            '  section v, lines 1..2, voice dj {\n'
+            '    use "line fade"\n'
+            '  }\n'
+        )
+        self.assertEqual(plan["voices"], {"dj": "#00ff66", "oz": "#ff00c8"})
+
+    def test_undeclared_voice_is_an_error_with_location(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  voices { dj: #00ff66 }\n'
+                '  section v, lines 1..2, voice oz {\n'
+                '    use "line fade"\n'
+                '  }\n'
+            )
+        err = ctx.exception
+        self.assertIn('voice "oz"', str(err))
+        self.assertIn("not declared", str(err))
+        self.assertEqual(err.line, 3)
+
+    def test_duplicate_voice_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook('  voices { dj: #00ff66, dj: #ff00c8 }\n')
+        self.assertIn("declared twice", str(ctx.exception))
+
+    def test_empty_voices_block_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook('  voices { }\n')
+        self.assertIn("no voices", str(ctx.exception))
+
+    def test_voices_in_strategy_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'strategy "t" {\n'
+                '  layout: line\n'
+                '  target: word\n'
+                '  voices { dj: #00ff66 }\n'
+                '  opacity: 0 -> 1, stretch\n'
+                '}\n',
+                filename="t.strat",
+            )
+        self.assertIn("voices belong in a playbook", str(ctx.exception))
+
+    def test_voices_block_twice_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  voices { dj: #00ff66 }\n'
+                '  voices { oz: #ff00c8 }\n'
+            )
+        self.assertIn("voices is already set", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

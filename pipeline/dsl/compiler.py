@@ -422,11 +422,25 @@ def _section_json(section):
     # plans are byte-identical.
     if section.phrase_per_line:
         out["phrase_per_line"] = True
+    # (0.9.5) `voice <name>` on the section header: only present
+    # when set, so existing plans are byte-identical.
+    if section.voice is not None:
+        out["voice"] = section.voice
     out.update(_body_json(section.moves, section.directives, section.links))
     return out
 
 
 def _compile_playbook(node):
+    # (0.9.5) defensive check for direct-AST use: the parser already
+    # validates section voices against the voices block with a
+    # location; the compiler repeats it so a hand-built AST can't
+    # slip an undeclared voice through.
+    for s in node.sections:
+        if s.voice is not None and s.voice not in node.voices:
+            raise DSLError(
+                f'section "{s.name}" uses voice "{s.voice}", which is '
+                f"not declared in the voices block"
+            )
     out = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
@@ -437,6 +451,10 @@ def _compile_playbook(node):
         "uses": [_use_json(u) for u in node.uses],
         "sections": [_section_json(s) for s in node.sections],
     }
+    # (0.9.5) the voice to color binding, only when the playbook
+    # declares one, so existing plans are byte-identical.
+    if node.voices:
+        out["voices"] = dict(node.voices)
     # v0.2: song-wide moves/directives/links at the top of a playbook
     # were parsed in v0.1 but silently dropped. they are kept now, and
     # only present when the playbook actually has any.

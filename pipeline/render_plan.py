@@ -1312,7 +1312,7 @@ def _anchor_point(ctx, create, scope_words, scope_lines, t0):
 
 
 def apply_create(ctx, create, scope_words, scope_lines, layout, t0,
-                 scope_id):
+                 scope_id, voice=None):
     """A create directive firing at t0. dust/ring use kinetic.py's
     spawn helpers; other text creates are single text elements; svg /
     formula units are errors."""
@@ -1325,7 +1325,10 @@ def apply_create(ctx, create, scope_words, scope_lines, layout, t0,
     lifetime = create.get("lifetime")
     lifetime = float(lifetime) if lifetime is not None else 1.0
     cx, cy = _anchor_point(ctx, create, scope_words, scope_lines, t0)
-    color = (255, 255, 255, 255)
+    # (0.9.5) a section voice colors its creates (title stays white
+    # when the section names no voice); dust/rings ride along.
+    color = _color(ctx.colors, voice) if voice is not None \
+        else (255, 255, 255, 255)
     els = []
     if name == "dust":
         els = spawn_dust(cx, cy, t0, color=color, life=lifetime,
@@ -1669,13 +1672,14 @@ def _named_trigger_time(trig, els, t0, end):
     return t0 if event == "starts" else end
 
 
-def apply_link(ctx, link, scope_words, scope_lines, scope_id):
+def apply_link(ctx, link, scope_words, scope_lines, scope_id,
+               voice=None):
     t, trig_els = resolve_trigger_time(ctx, link, scope_words,
                                        scope_lines, scope_id)
     action = link["action"]
     if action["kind"] == "create":
         apply_create(ctx, action, scope_words, scope_lines,
-                     "center-stack", t, scope_id)
+                     "center-stack", t, scope_id, voice=voice)
         return
     # prim action: no explicit target -> the trigger element(s).
     target = action.get("target") or {}
@@ -1698,7 +1702,7 @@ def apply_link(ctx, link, scope_words, scope_lines, scope_id):
 # ---------------------------------------------------------------- strategy / section application
 def apply_strategy(ctx, strat, scope_words, scope_lines, scope_id,
                    resolver, scope_end=None, depth=0,
-                   invocation_name=None):
+                   invocation_name=None, voice=None):
     if depth > MAX_USE_DEPTH:
         raise RenderPlanError(
             f"strategy use depth over {MAX_USE_DEPTH} — a use cycle "
@@ -1726,7 +1730,7 @@ def apply_strategy(ctx, strat, scope_words, scope_lines, scope_id,
                               use.get("target"))
         apply_strategy(ctx, sub, w2, l2, scope_id, resolver,
                        scope_end=scope_end, depth=depth + 1,
-                       invocation_name=use.get("as"))
+                       invocation_name=use.get("as"), voice=voice)
     for mv in strat.get("moves", []):
         apply_move(ctx, mv, scope_words, scope_lines, layout, scope_id)
     for d in strat.get("directives", []):
@@ -1735,12 +1739,13 @@ def apply_strategy(ctx, strat, scope_words, scope_lines, scope_id,
             for wi in scope_words:
                 wd = ctx.words[wi]
                 apply_create(ctx, d, [wi], [wd["line"]], layout,
-                             wd["start"], scope_id)
+                             wd["start"], scope_id, voice=voice)
         elif d["kind"] == "build":
             apply_build(ctx, d, scope_words, scope_lines, scope_end,
                         scope_id)
     for ln in strat.get("links", []):
-        apply_link(ctx, ln, scope_words, scope_lines, scope_id)
+        apply_link(ctx, ln, scope_words, scope_lines, scope_id,
+                   voice=voice)
     if invocation_name and scope_words:
         starts = min(ctx.words[i]["start"] for i in scope_words)
         ends = max(ctx.words[i]["end"] for i in scope_words)
@@ -1783,12 +1788,26 @@ def apply_section(ctx, section, resolver):
     print(f"  section {name}: lines {lines[0] if lines else '-'}"
           f"..{lines[-1] if lines else '-'} ({len(words)} words)",
           flush=True)
+    # (0.9.5) a section voice re-colors everything staged under it.
+    # words and lines carry the aligner's voice ("solo") by default,
+    # and elements take their color from that voice at creation, so
+    # overriding it here -- before any use/move/directive runs --
+    # flows through to every element the section stages, including
+    # anything the fallback later picks up. sections are disjoint
+    # by line, so no word is re-colored twice.
+    voice = section.get("voice")
+    if voice is not None:
+        for wi in words:
+            ctx.words[wi]["voice"] = voice
+        for ln in lines:
+            if 0 < ln <= len(ctx.lines):
+                ctx.lines[ln - 1]["voice"] = voice
     for use in section.get("uses", []):
         strat = resolver.resolve(use)
         w2, l2 = narrow_scope(ctx, words, lines, use.get("target"))
         apply_strategy(ctx, strat, w2, l2, scope_id, resolver,
                        scope_end=section_end,
-                       invocation_name=use.get("as"))
+                       invocation_name=use.get("as"), voice=voice)
     for mv in section.get("moves", []):
         # section moves default to the line layout unless a use set one;
         # plain inline prims stage as line rows.
@@ -1809,11 +1828,12 @@ def apply_section(ctx, section, resolver):
                 t0 = ctx.words[words[0]]["start"]
             else:
                 t0 = 0.0
-            apply_create(ctx, d, words, lines, "line", t0, scope_id)
+            apply_create(ctx, d, words, lines, "line", t0, scope_id,
+                         voice=voice)
         elif d["kind"] == "build":
             apply_build(ctx, d, words, lines, section_end, scope_id)
     for ln in section.get("links", []):
-        apply_link(ctx, ln, words, lines, scope_id)
+        apply_link(ctx, ln, words, lines, scope_id, voice=voice)
 
 
 def apply_plan(ctx, plan, resolver):
@@ -1947,6 +1967,18 @@ def palette_colors(plan):
                 colors["aux"] = _parse_color(pal["colors"][1])
         except RenderPlanError as exc:
             print(f"  WARNING: palette ignored: {exc}", flush=True)
+    # (0.9.5) a playbook's `voices { name: color }` block maps voice
+    # names to colors. a section's `voice <name>` draws its words in
+    # that voice's color. unknown voices fall back to white at draw
+    # time (_color); a bad color here warns and keeps the default.
+    voices = plan.get("voices") or {}
+    if isinstance(voices, dict):
+        for name, col in voices.items():
+            try:
+                colors[name] = _parse_color(col)
+            except RenderPlanError as exc:
+                print(f"  WARNING: voice {name!r} color ignored: {exc}",
+                      flush=True)
     return colors
 
 

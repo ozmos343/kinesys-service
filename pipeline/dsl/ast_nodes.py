@@ -138,6 +138,10 @@ class Body:
     layout: tuple | None = None      # (name, params dict) -- strategy only
     default_target: str | None = None   # granularity -- strategy only
     palette: dict | None = None
+    # (0.9.5) `voices { name: color, ... }` — a playbook-level voice
+    # to color binding. sections name a voice; the renderer draws the
+    # section's words in that voice's color. playbook only.
+    voices: dict = field(default_factory=dict)      # {name: "#rrggbb"}
     # (0.9.3) `phrase per line` in a section body: each lyric line in
     # the section is its own phrase, so line elements exit at their
     # own line's end instead of the phrase end. Section only.
@@ -157,7 +161,14 @@ class Section:
     # (0.9.3) `phrase per line`: each lyric line in the section is its
     # own phrase, so line elements exit at their own line's end.
     phrase_per_line: bool = False
-    links: list = field(default_factory=list)        # Link
+    # (0.9.5) `voice <name>` on the section header: who delivers this
+    # section. the renderer draws the section's words (and its creates)
+    # in that voice's color, from the playbook's `voices` block. None
+    # keeps the aligner's voice (solo -> white). voice_line/voice_col
+    # locate the name for the undeclared-voice error.
+    voice: str | None = None
+    voice_line: int = 0
+    voice_col: int = 0
 
 
 @dataclass
@@ -185,3 +196,6 @@ class Playbook:
     moves: list = field(default_factory=list)        # v0.2: song-wide Prim
     directives: list = field(default_factory=list)   # v0.2: song-wide Create | Build
     links: list = field(default_factory=list)        # v0.2: song-wide Link
+    # (0.9.5) voice to color binding, from the `voices { }` block.
+    # {name: "#rrggbb"}; empty when the playbook declares none.
+    voices: dict = field(default_factory=dict)

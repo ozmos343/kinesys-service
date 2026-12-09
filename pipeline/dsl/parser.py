@@ -220,18 +220,33 @@ class Parser:
         # v0.2: a playbook never sets layout/target/palette (those
         # belong to strategies) -- allow_meta=False so a stray one
         # errors instead of being silently dropped, as in v0.1.
-        body = self._parse_body(allow_section=True, allow_use=True, allow_meta=False)
+        # (0.9.5) a playbook may declare a voices block (voice to
+        # color), which its sections name with `, voice <name>`.
+        body = self._parse_body(allow_section=True, allow_use=True,
+                                allow_meta=False, allow_voices=True)
         self._expect("}")
+        # (0.9.5) every section voice must be declared in the voices
+        # block -- an undeclared voice is a compile error, located
+        # at the voice name on the section header.
+        for s in body.sections:
+            if s.voice is not None and s.voice not in body.voices:
+                raise DSLError(
+                    f'section "{s.name}" uses voice "{s.voice}", which '
+                    f"is not declared in the voices block",
+                    self.filename, s.voice_line, s.voice_col,
+                )
         return ast.Playbook(
             name=name, song=song, groups=body.groups,
             sections=body.sections, uses=body.uses,
             moves=body.moves, directives=body.directives, links=body.links,
+            voices=body.voices,
         )
 
     # -- bodies -------------------------------------------------------
 
     def _parse_body(self, allow_section, allow_use, allow_meta=True,
-                    allow_group=True, allow_phrase=False):
+                    allow_group=True, allow_phrase=False,
+                    allow_voices=False):
         body = ast.Body()
         while True:
             self._skip_newlines()
@@ -257,6 +272,15 @@ class Parser:
                 if body.palette is not None:
                     self.error("palette is already set", tok)
                 body.palette = self._parse_palette()
+            elif word == "voices":
+                # (0.9.5) playbook-level voice to color binding:
+                # `voices { dj: #00ff66, oz: #ff00c8 }`. sections name
+                # a voice with `, voice <name>` on the header.
+                if not allow_voices:
+                    self.error("voices belong in a playbook, not here", tok)
+                if body.voices:
+                    self.error("voices is already set", tok)
+                body.voices = self._parse_voices()
             elif word == "group":
                 if not allow_group:
                     self.error(
@@ -322,7 +346,7 @@ class Parser:
                     f"unexpected {tok.describe()} -- expected a prim "
                     f"({', '.join(sorted(ATTRIBUTES))}), 'prim \"name\" = ...', "
                     f"'create', 'build', 'on', 'when', 'group', 'layout', "
-                    f"'phrase per line', 'target' or 'palette' (or a system treatment: "
+                    f"'phrase per line', 'target', 'palette' or 'voices' (or a system treatment: "
                     f"{', '.join(sorted(system_names()))})",
                     tok,
                 )
@@ -393,6 +417,49 @@ class Parser:
             else:
                 self.error(f"unknown color {item!r}", self.peek())
         return {"colors": colors}
+
+    def _parse_voices(self):
+        # (0.9.5) `voices { dj: #00ff66, oz: #ff00c8 }` -- a
+        # playbook-level voice to color binding. entries are
+        # `name: color`, separated by commas or newlines. colors are
+        # #hex or a named color (white/black/gold/green/pink/cyan).
+        self._expect_kw("voices")
+        self._expect("{")
+        voices = {}
+        while True:
+            self._skip_newlines()
+            tok = self.peek()
+            if tok.type == "}":
+                self.next()
+                break
+            if tok.type == "EOF":
+                self.error("unterminated voices block", tok)
+            name_tok = tok
+            name = self._expect_ident()
+            self._expect(":")
+            ctok = self.peek()
+            if ctok.type == "COLOR":
+                color = self.next().value
+            elif ctok.type == "IDENT" and ctok.value.lower() in NAMED_COLORS:
+                color = NAMED_COLORS[self.next().value.lower()]
+            else:
+                self.error(f"expected a color but found {ctok.describe()}", ctok)
+            if name in voices:
+                self.error(f"voice {name!r} is declared twice", name_tok)
+            voices[name] = color
+            self._skip_newlines()
+            self._accept(",")
+        if not voices:
+            self.error("voices block declares no voices", tok)
+        return voices
+
+    def _parse_voice_clause(self):
+        # `, voice <name>` on a section header, after the range/time.
+        # returns (name, line, col) of the voice name.
+        self._expect_kw("voice")
+        tok = self.peek()
+        name = self._expect_ident()
+        return name, tok.line, tok.col
 
     # -- targets and ranges ------------------------------------------
 
@@ -1351,6 +1418,9 @@ class Parser:
         # range at all -- its range is null in the JSON and the times
         # are the section.
         time = None
+        voice = None
+        voice_line = 0
+        voice_col = 0
         if self._is_kw(self.peek(), "from"):
             self.next()
             start = self._parse_time()
@@ -1367,17 +1437,29 @@ class Parser:
         else:
             rng = self.parse_lyric_range()
             if self._accept(","):
-                self._expect_kw("from")
-                start = self._parse_time()
-                self._expect_kw("to")
-                end = self._parse_time()
-                if end <= start:
+                if self._is_kw(self.peek(), "from"):
+                    self.next()
+                    start = self._parse_time()
+                    self._expect_kw("to")
+                    end = self._parse_time()
+                    if end <= start:
+                        self.error(
+                            f"a section's end ({end}s) comes before its start "
+                            f"({start}s)",
+                            self.peek(),
+                        )
+                    time = (start, end)
+                elif self._is_kw(self.peek(), "voice"):
+                    voice, voice_line, voice_col = self._parse_voice_clause()
+                else:
                     self.error(
-                        f"a section's end ({end}s) comes before its start "
-                        f"({start}s)",
+                        "expected 'from' or 'voice' after a section range",
                         self.peek(),
                     )
-                time = (start, end)
+        # (0.9.5) a voice clause may follow the range/time:
+        # `section verse-1a, lines 2..4, voice dj { ... }`.
+        if time is not None and voice is None and self._accept(","):
+            voice, voice_line, voice_col = self._parse_voice_clause()
         self._expect("{")
         body = self._parse_body(allow_section=False, allow_use=True,
                                 allow_meta=False, allow_group=False,
@@ -1393,6 +1475,7 @@ class Parser:
             name=name, range=rng, time=time, uses=body.uses,
             moves=body.moves, directives=body.directives, links=body.links,
             phrase_per_line=body.phrase_per_line,
+            voice=voice, voice_line=voice_line, voice_col=voice_col,
         )
 
     def _parse_group(self):
