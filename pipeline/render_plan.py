@@ -63,6 +63,16 @@ Composition rules (decisions taken here, flagged in the test record):
     to claim a unit wins its slot; a later strategy for the same unit
     adds its prims to the same element (prims compose; layouts do not
     duplicate the text). a note is printed when a later layout differs.
+  - (0.9.6) a line and its words are never BOTH drawn: a word prim
+    on a line-staged line splits the line — the line element drops
+    and its words carry the line's tweens (position offsets
+    re-derived per word); later line prims distribute to the words.
+    word elements replace the line image, never layer over it.
+    a link trigger or create anchor never builds an element to read
+    its schedule or slot: trigger times come from the word/line
+    timings, anchor slots from the staged position (or the line
+    layout when unstaged), and a spawn anchored `at word center`
+    sits on that word, not at screen centre.
   - a word/line/letter element is invisible before its first tween
     (enter is pulled forward to the earliest tween t0 in a post-pass)
     and fades out at its layout exit; a letter element enters at its
@@ -357,6 +367,7 @@ class Ctx:
         self._structure_persist = "section"
         self._structure_clear = None
         self.notes = []
+        self._split_lines = set()  # lines split to words (0.9.6)
 
     def note(self, msg):
         self.notes.append(msg)
@@ -510,8 +521,13 @@ def _letter_slots(ctx, word_idx, cx, size):
 
 
 def _fade_out(el, t0, dur=OUT_DUR):
-    el.add(Tween("opacity", t0, dur, 1.0, 0.0, mode="fixed",
-                 easing="linear"))
+    # (0.9.6) the fade is tagged so a line split can tell it apart
+    # from the line's own opacity prims and not replay it: each
+    # word element carries its own exit fade already.
+    tw = Tween("opacity", t0, dur, 1.0, 0.0, mode="fixed",
+               easing="linear")
+    tw._is_exit_fade = True
+    el.add(tw)
 
 
 # ---------------------------------------------------------------- strategy resolution
@@ -917,6 +933,149 @@ def ensure_phrase_elements(ctx, phrase_lines, layout):
     return words
 
 
+# ---------------------------------------------------------------- 0.9.6: split + trigger/anchor schedules
+def _slot_for_word_actual(ctx, word_idx):
+    """(cx, cy, w, h) for a word's real slot — where it is staged,
+    or where the line layout puts it. Used by anchors: a spawn
+    anchored at a word sits on that word, not at screen centre.
+    Never creates an element."""
+    el = ctx.by_key.get(("word", word_idx))
+    if el is not None:
+        w, h = el.image.size
+        return el._slot[0], el._slot[1], w, h
+    try:
+        cx, cy, size = _slot_for_word_line(ctx, word_idx)
+    except RenderPlanError:
+        return W // 2, H // 2, 0, 0
+    wd = ctx.words[word_idx]
+    _img, (tw, th) = text_image(wd["word"], ctx.font, size,
+                                _color(ctx.colors, wd["voice"]))
+    return cx, cy, tw, th
+
+
+def _slot_for_line_actual(ctx, line_no):
+    """(cx, cy, w, h) for a line's real slot, without creating an
+    element."""
+    el = ctx.by_key.get(("line", line_no))
+    if el is not None:
+        w, h = el.image.size
+        return el._slot[0], el._slot[1], w, h
+    try:
+        cx, cy, size, _w = _slot_for_line_line(ctx, line_no)
+    except RenderPlanError:
+        return W // 2, H // 2, 0, 0
+    text = ctx.line_text.get(line_no, "")
+    _img, (tw, th) = text_image(text, ctx.font, size,
+                                _color(ctx.colors, "solo"))
+    return cx, cy, tw, th
+
+
+def _schedule_for_word(ctx, word_idx):
+    """(enter, exit, entry_dur) for a word's trigger schedule —
+    when it starts, when it clears, how long its entry tween runs.
+    Uses the staged element when one exists, else the word's own
+    timings. Never creates an element: resolving a trigger used to
+    build a full-size center-stack word element just to read its
+    schedule, and that element flashed on screen at the word's
+    start (0.8.8 fixed the same hazard for build bricks; the
+    trigger path still had it — dj - stupid people v3 showed a
+    150px "Hate" over the chorus line)."""
+    el = ctx.by_key.get(("word", word_idx))
+    if el is not None:
+        entry = 0.3
+        if el.tweens:
+            entry = min(el.tweens, key=lambda tw: tw.t0).duration
+        return el.enter, el.exit, entry
+    wd = ctx.words[word_idx]
+    _s, exit_, _f = _exit_for_word(ctx, word_idx, "center-stack")
+    return wd["start"], exit_, 0.3
+
+
+def _schedule_for_line(ctx, line_no):
+    """(enter, exit, entry_dur) for a line's trigger schedule.
+    Never creates an element."""
+    el = ctx.by_key.get(("line", line_no))
+    if el is not None:
+        entry = 0.3
+        if el.tweens:
+            entry = min(el.tweens, key=lambda tw: tw.t0).duration
+        return el.enter, el.exit, entry
+    span = ctx.line_span(line_no)
+    if span is None:
+        raise RenderPlanError(f"line {line_no} has no words or span")
+    start, end = span
+    return start, end + OUT_DUR, 0.3
+
+
+def _schedule_for_letters(ctx, word_idx):
+    """(enter, exit, entry_dur) for a word's letter schedule.
+    Never creates elements."""
+    els = ctx.by_key.get(("chars", word_idx))
+    if els:
+        entry = 0.3
+        first = min((tw for el in els for tw in el.tweens),
+                    key=lambda tw: tw.t0, default=None)
+        if first is not None:
+            entry = first.duration
+        return (min(el.enter for el in els),
+                max(el.exit for el in els), entry)
+    wd = ctx.words[word_idx]
+    slices = partition_times(wd["start"], wd["end"], len(wd["word"]))
+    _s, exit_, _f = _exit_for_word(ctx, word_idx, "center-stack")
+    return slices[0][0], exit_, slices[0][1]
+
+
+def _split_line(ctx, line_no):
+    """Word elements REPLACE a line element, never layer over it.
+
+    A line staged at both granularities — line prims and word prims
+    on the same words — used to draw the whole line image plus each
+    word image on top of it, double-drawing every glyph (and worse
+    when the two disagree on scale or position mid-tween: the word
+    appears twice, at two sizes). Splitting drops the line element,
+    stages every word of the line as its own line-layout element,
+    and replays the line's tweens onto each word (position offsets
+    re-derived from the word's own slot, so a line rise still rises
+    the whole line together). The exit fade is not replayed — each
+    word element carries its own. A split line stays split: later
+    line prims distribute to its words instead of rebuilding the
+    line element. When a line prim and a word prim target the same
+    attribute, the word prim wins after the word's start (the
+    existing last-tween-wins rule) — so a section that wants both
+    should put the shared treatment in the word prims."""
+    el = ctx.by_key.pop(("line", line_no), None)
+    if el is None:
+        return
+    if el in ctx.elements:
+        ctx.elements.remove(el)
+    idxs = ctx.words_by_line.get(line_no, [])
+    for i in idxs:
+        lst = [e for e in ctx.word_elements.get(i, []) if e is not el]
+        if lst:
+            ctx.word_elements[i] = lst
+        else:
+            ctx.word_elements.pop(i, None)
+    slot = el._slot
+    tweens = [tw for tw in el.tweens
+              if not getattr(tw, "_is_exit_fade", False)]
+    for i in idxs:
+        wel = ensure_word_element(ctx, i, "line")
+        wsx, wsy = wel._slot
+        for tw in tweens:
+            v0, v1 = tw.v0, tw.v1
+            if tw.attr == "position" and isinstance(v0, tuple):
+                v0 = (wsx + (v0[0] - slot[0]),
+                      wsy + (v0[1] - slot[1]))
+                v1 = (wsx + (v1[0] - slot[0]),
+                      wsy + (v1[1] - slot[1]))
+            wel.add(Tween(tw.attr, tw.t0, tw.duration, v0, v1,
+                          mode=tw.mode, easing=tw.easing))
+    ctx._split_lines.add(line_no)
+    ctx.note(f"line {line_no} split to words: its line element is "
+             f"dropped, its {len(idxs)} words carry the line's "
+             f"{len(tweens)} tweens")
+
+
 # ---------------------------------------------------------------- prim translation
 def _parse_color(value):
     if isinstance(value, str):
@@ -1214,6 +1373,11 @@ def apply_move(ctx, move, scope_words, scope_lines, layout, scope_id,
                                           scope_lines)
         char_range = target.get("range")
         for wi in words:
+            # (0.9.6) letters replace the line image too.
+            ln = ctx.words[wi]["line"]
+            if ln not in ctx._split_lines \
+                    and ("line", ln) in ctx.by_key:
+                _split_line(ctx, ln)
             units = ensure_letter_elements(ctx, wi, layout, char_range)
             for (el, st0, sdur, _k) in units:
                 el._is_letter = True
@@ -1226,6 +1390,11 @@ def apply_move(ctx, move, scope_words, scope_lines, layout, scope_id,
         return
     if target.get("granularity") in ("char", "chars"):
         for wi in scope_words:
+            # (0.9.6) letters replace the line image too.
+            ln = ctx.words[wi]["line"]
+            if ln not in ctx._split_lines \
+                    and ("line", ln) in ctx.by_key:
+                _split_line(ctx, ln)
             units = ensure_letter_elements(ctx, wi, layout)
             for (el, st0, sdur, _k) in units:
                 el._is_letter = True
@@ -1241,10 +1410,40 @@ def apply_move(ctx, move, scope_words, scope_lines, layout, scope_id,
         _words, lines = resolve_target_words(ctx, target, scope_words,
                                              scope_lines)
         for ln in lines:
-            el = ensure_line_element(ctx, ln, layout)
             span = ctx.line_span(ln)
             window = max(span[1] - span[0], 0.05) if span else 1.0
             t0 = t0_override if t0_override is not None else span[0]
+            has_word_rep = any(
+                ("word", wi) in ctx.by_key
+                or ("chars", wi) in ctx.by_key
+                for wi in ctx.words_by_line.get(ln, []))
+            if ln in ctx._split_lines or has_word_rep:
+                # (0.9.6) the line is already staged at word
+                # granularity: the prim distributes to the words
+                # instead of building a line element over them.
+                # a word prim first, line prim second, lands here
+                # just as a line prim first, word prim second,
+                # lands in _split_line — either order splits.
+                ctx._split_lines.add(ln)
+                targets = []
+                for wi in ctx.words_by_line.get(ln, []):
+                    wel = ctx.by_key.get(("word", wi))
+                    if wel is not None:
+                        targets.append(wel)
+                        continue
+                    letter_els = ctx.by_key.get(("chars", wi))
+                    if letter_els:
+                        targets.extend(letter_els)
+                        continue
+                    targets.append(ensure_word_element(ctx, wi, layout))
+                for el in targets:
+                    apply_prim_to_element(ctx, move, el, t0, window)
+                if name:
+                    dur, _mode = _tween_dur(move, window)
+                    _record_named_prim(ctx, scope_id, name, targets,
+                                       t0, dur)
+                continue
+            el = ensure_line_element(ctx, ln, layout)
             apply_prim_to_element(ctx, move, el, t0, window)
             if name:
                 dur, _mode = _tween_dur(move, window)
@@ -1253,6 +1452,13 @@ def apply_move(ctx, move, scope_words, scope_lines, layout, scope_id,
     # word granularity (default), or an explicit word target.
     words, _ln = resolve_target_words(ctx, target, scope_words,
                                       scope_lines)
+    for wi in words:
+        # (0.9.6) a word prim on a line-staged line splits it:
+        # the line element drops and its words carry the line's
+        # tweens, so the word never layers over the line image.
+        ln = ctx.words[wi]["line"]
+        if ln not in ctx._split_lines and ("line", ln) in ctx.by_key:
+            _split_line(ctx, ln)
     for idx, wi in enumerate(words):
         el = ensure_word_element(ctx, wi, layout,
                                  exit_override=exit_override)
@@ -1269,12 +1475,15 @@ def apply_move(ctx, move, scope_words, scope_lines, layout, scope_id,
 # ---------------------------------------------------------------- create / build
 def _anchor_point(ctx, create, scope_words, scope_lines, t0):
     """(cx, cy) for a create's anchor: target element slot + place +
-    offset. No anchor -> the current scope's first word centre."""
+    offset. No anchor -> screen centre. (0.9.6) the slot is the
+    target's REAL staged position — an existing element's slot,
+    else its line-layout slot — never by building a throwaway
+    element: the old code created a full-size center-stack word
+    element just to read its slot (which flashed on screen), and
+    anchored at screen centre instead of on the word, so a ring
+    meant for the first word sat in the middle of the line."""
     anchor = create.get("anchor")
     if anchor is None:
-        if scope_words:
-            el = ensure_word_element(ctx, scope_words[0], "center-stack")
-            return el._slot
         return (W // 2, H // 2)
     target = anchor.get("target") or {}
     words, lines = resolve_target_words(ctx, target, scope_words,
@@ -1282,13 +1491,11 @@ def _anchor_point(ctx, create, scope_words, scope_lines, t0):
     if target.get("kind") == "line" or target.get("granularity") == "line":
         if not lines:
             return (W // 2, H // 2)
-        el = ensure_line_element(ctx, lines[0], "center-stack")
+        cx, cy, w, h = _slot_for_line_actual(ctx, lines[0])
     elif words:
-        el = ensure_word_element(ctx, words[0], "center-stack")
+        cx, cy, w, h = _slot_for_word_actual(ctx, words[0])
     else:
         return (W // 2, H // 2)
-    cx, cy = el._slot
-    w, h = el.image.size
     place = anchor.get("place", "center")
     if place == "corner":
         cx, cy = cx + w / 2, cy + h / 2
@@ -1592,26 +1799,38 @@ def resolve_trigger_time(ctx, link, scope_words, scope_lines, scope_id):
             "name is in scope (the compiler normally enforces this)")
     words, lines = resolve_target_words(ctx, target, scope_words,
                                         scope_lines)
-    els = []
+    # (0.9.6) trigger times come from schedules, not from elements:
+    # resolving a trigger used to BUILD the element it named (a
+    # full-size center-stack word for a word trigger), which then
+    # flashed on screen. existing staged elements are reused for
+    # condition solving; anything else is schedule math.
+    sched = []  # (enter, exit, entry_dur) per addressed unit
+    els = []    # staged elements only, for conditions / prim actions
     if target.get("kind") == "line" or target.get("granularity") == "line":
         for ln in lines:
-            els.append(ensure_line_element(ctx, ln, "center-stack"))
+            sched.append(_schedule_for_line(ctx, ln))
+            el = ctx.by_key.get(("line", ln))
+            if el is not None:
+                els.append(el)
     elif target.get("kind") in ("chars", "char"):
         for wi in words:
-            for (el, _a, _b, _c) in ensure_letter_elements(
-                    ctx, wi, "center-stack", target.get("range")):
-                els.append(el)
+            sched.append(_schedule_for_letters(ctx, wi))
+            els.extend(ctx.by_key.get(("chars", wi), []))
     else:
         for wi in words:
-            els.append(ensure_word_element(ctx, wi, "center-stack"))
-    if not els:
+            sched.append(_schedule_for_word(ctx, wi))
+            el = ctx.by_key.get(("word", wi))
+            if el is not None:
+                els.append(el)
+    if not sched:
         raise RenderPlanError(f"link trigger {target!r} addresses "
                               "nothing in this song")
     if "condition" in trig:
         cond = trig["condition"]
         if "state" in cond:
-            t = min(el.enter for el in els) if cond["state"] == "visible" \
-                else max(el.exit for el in els)
+            t = min(s[0] for s in sched) \
+                if cond["state"] == "visible" \
+                else max(s[1] for s in sched)
             return t, els
         attr = cond["attribute"]
         if attr in ("color", "content"):
@@ -1628,18 +1847,14 @@ def resolve_trigger_time(ctx, link, scope_words, scope_lines, scope_id):
             "never becomes true for the trigger element")
     event = trig.get("event", "lands")
     if event == "starts":
-        return min(el.enter for el in els), els
+        return min(s[0] for s in sched), els
     if event == "ends":
-        return max(el.exit for el in els), els
+        return max(s[1] for s in sched), els
     # lands: enter + the earliest entry tween's duration.
     best = None
-    for el in els:
-        entry = 0.3
-        if el.tweens:
-            first = min(el.tweens, key=lambda tw: tw.t0)
-            entry = first.duration
-        best = el.enter + entry if best is None \
-            else min(best, el.enter + entry)
+    for (enter, _exit, entry) in sched:
+        cand = enter + entry
+        best = cand if best is None else min(best, cand)
     return best, els
 
 
@@ -1689,11 +1904,20 @@ def apply_link(ctx, link, scope_words, scope_lines, scope_id,
             apply_prim_to_element(ctx, action, el, t, 1.0)
         return
     if "granularity" in target and len(target) == 1:
-        for el in trig_els:
-            window = 1.0
-            if hasattr(el, "_word_idx"):
-                window = _window_for_word(ctx, el._word_idx)
-            apply_prim_to_element(ctx, action, el, t, window)
+        if trig_els:
+            for el in trig_els:
+                window = 1.0
+                if hasattr(el, "_word_idx"):
+                    window = _window_for_word(ctx, el._word_idx)
+                apply_prim_to_element(ctx, action, el, t, window)
+            return
+        # (0.9.6) no staged trigger element: stage the trigger
+        # words through the normal path instead of priming a
+        # throwaway center-stack element for them.
+        words, lines = resolve_target_words(
+            ctx, link["trigger"]["target"], scope_words, scope_lines)
+        apply_move(ctx, action, words, lines, "center-stack",
+                   scope_id, t0_override=t)
         return
     apply_move(ctx, action, scope_words, scope_lines, "center-stack",
                scope_id, t0_override=t)
