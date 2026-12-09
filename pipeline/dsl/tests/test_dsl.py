@@ -887,6 +887,62 @@ class TestTimeOnlySections(unittest.TestCase):
         self.assertIn("end", str(ctx.exception))
 
 
+class TestPhrasePerLine(unittest.TestCase):
+    # (0.9.3) `phrase per line`: each lyric line in the section is
+    # its own phrase, so line elements exit at their own line's end
+    # instead of piling up until the phrase end.
+    def test_phrase_per_line_in_section_compiles(self):
+        plan = compile_source(
+            'playbook "p" for song demo_song {\n'
+            '  section verse, lines 1..3 {\n'
+            '    phrase per line\n'
+            '    use "@system/line fade"\n'
+            '  }\n'
+            '  section chorus, lines 4..6 {\n'
+            '    use "@system/line fade"\n'
+            '  }\n'
+            '}\n',
+            filename="p.play",
+        )
+        self.assertTrue(plan["sections"][0]["phrase_per_line"])
+        self.assertNotIn("phrase_per_line", plan["sections"][1])
+
+    def test_phrase_per_line_in_time_only_section_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'playbook "p" for song demo_song {\n'
+                '  section bridge, from 1:24 to 1:40 {\n'
+                '    phrase per line\n'
+                '  }\n'
+                '}\n',
+                filename="p.play",
+            )
+        self.assertIn("lyric range", str(ctx.exception))
+
+    def test_phrase_per_line_in_strategy_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'strategy "s" {\n'
+                '  phrase per line\n'
+                '}\n',
+                filename="s.strat",
+            )
+        self.assertIn("belongs in a section", str(ctx.exception))
+
+    def test_phrase_per_line_twice_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'playbook "p" for song demo_song {\n'
+                '  section verse, lines 1..3 {\n'
+                '    phrase per line\n'
+                '    phrase per line\n'
+                '  }\n'
+                '}\n',
+                filename="p.play",
+            )
+        self.assertIn("already set", str(ctx.exception))
+
+
 class TestSystemLibrary(unittest.TestCase):
     def test_library_loads_and_compiles(self):
         from dsl.system_library import list_system_strategies, system_names

@@ -385,12 +385,19 @@ class Ctx:
             self.word_elements.setdefault(word_idx, []).append(element)
 
 
-def build_phrases(lines, section_of):
+def build_phrases(lines, section_of, per_line=None):
+    # (0.9.3) `per_line` is the set of line numbers whose section
+    # carries `phrase per line`: each such line starts a new phrase,
+    # so its elements exit at its own end instead of piling up until
+    # the phrase end. Without it, a fast section (gaps < 1.5s) is one
+    # long phrase and every line in it stays on screen until the last
+    # line ends — nine lines at once in verse 3 of dj - stupid people
+    # take 44, which is exactly the pile oz called overwhelming.
     phrases = []
     cur = [lines[0]]
     for prev, e in zip(lines, lines[1:]):
         gap = e["start"] - prev["end"]
-        if gap > PHRASE_GAP or section_of(e["line"]) != section_of(prev["line"]):
+        if gap > PHRASE_GAP or section_of(e["line"]) != section_of(prev["line"]) or (per_line and e["line"] in per_line):
             phrases.append(cur)
             cur = [e]
         else:
@@ -1999,7 +2006,18 @@ def main():
                         for ln in range(lo, hi + 1):
                             sec_of[ln] = s["name"]
                 ctx.section_of = lambda line_no: sec_of.get(line_no)
-                ctx.phrases = build_phrases(events, ctx.section_of)
+                # (0.9.3) lines whose section carries `phrase per line`
+                # each start their own phrase.
+                per_line = set()
+                for s in plan.get("sections", []):
+                    if s.get("phrase_per_line"):
+                        rng = s.get("range") or {}
+                        if "lines" in rng:
+                            lo, hi = rng["lines"]
+                            per_line.update(range(lo, hi + 1))
+                        elif "line" in rng:
+                            per_line.add(rng["line"])
+                ctx.phrases = build_phrases(events, ctx.section_of, per_line)
 
                 resolver = Resolver(args.strat,
                                     _load_strats(args.strats_json))

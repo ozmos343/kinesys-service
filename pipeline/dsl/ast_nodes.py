@@ -138,6 +138,10 @@ class Body:
     layout: tuple | None = None      # (name, params dict) -- strategy only
     default_target: str | None = None   # granularity -- strategy only
     palette: dict | None = None
+    # (0.9.3) `phrase per line` in a section body: each lyric line in
+    # the section is its own phrase, so line elements exit at their
+    # own line's end instead of the phrase end. Section only.
+    phrase_per_line: bool = False
 
 
 @dataclass
@@ -149,6 +153,10 @@ class Section:
     uses: list = field(default_factory=list)         # Use
     moves: list = field(default_factory=list)        # inline Prim
     directives: list = field(default_factory=list)   # inline Create | Build
+    links: list = field(default_factory=list)        # Link
+    # (0.9.3) `phrase per line`: each lyric line in the section is its
+    # own phrase, so line elements exit at their own line's end.
+    phrase_per_line: bool = False
     links: list = field(default_factory=list)        # Link
 
 

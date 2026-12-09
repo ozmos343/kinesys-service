@@ -418,6 +418,10 @@ def _section_json(section):
         ),
         "uses": [_use_json(u) for u in section.uses],
     }
+    # (0.9.3) `phrase per line`: only present when set, so existing
+    # plans are byte-identical.
+    if section.phrase_per_line:
+        out["phrase_per_line"] = True
     out.update(_body_json(section.moves, section.directives, section.links))
     return out
 

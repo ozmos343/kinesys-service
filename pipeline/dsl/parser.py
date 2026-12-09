@@ -231,7 +231,7 @@ class Parser:
     # -- bodies -------------------------------------------------------
 
     def _parse_body(self, allow_section, allow_use, allow_meta=True,
-                    allow_group=True):
+                    allow_group=True, allow_phrase=False):
         body = ast.Body()
         while True:
             self._skip_newlines()
@@ -265,6 +265,22 @@ class Parser:
                         tok,
                     )
                 body.groups.append(self._parse_group())
+            elif word == "phrase":
+                # (0.9.3) `phrase per line` — a section-level directive:
+                # each lyric line in the section is its own phrase, so
+                # line elements exit at their own line's end instead of
+                # piling up until the phrase end. Only in a section.
+                if not allow_phrase:
+                    self.error(
+                        "phrase per line belongs in a section, not here",
+                        tok,
+                    )
+                if body.phrase_per_line:
+                    self.error("phrase per line is already set", tok)
+                self.next()  # consume 'phrase'
+                self._expect_kw("per")
+                self._expect_kw("line")
+                body.phrase_per_line = True
             elif word == "on":
                 self._parse_on_block(body, allow_group=allow_group)
             elif word == "when":
@@ -306,7 +322,7 @@ class Parser:
                     f"unexpected {tok.describe()} -- expected a prim "
                     f"({', '.join(sorted(ATTRIBUTES))}), 'prim \"name\" = ...', "
                     f"'create', 'build', 'on', 'when', 'group', 'layout', "
-                    f"'target' or 'palette' (or a system treatment: "
+                    f"'phrase per line', 'target' or 'palette' (or a system treatment: "
                     f"{', '.join(sorted(system_names()))})",
                     tok,
                 )
@@ -1364,11 +1380,19 @@ class Parser:
                 time = (start, end)
         self._expect("{")
         body = self._parse_body(allow_section=False, allow_use=True,
-                                allow_meta=False, allow_group=False)
+                                allow_meta=False, allow_group=False,
+                                allow_phrase=True)
         self._expect("}")
+        if body.phrase_per_line and rng is None:
+            self.error(
+                "phrase per line needs a lyric range -- a time-only "
+                "section has no lines to break",
+                self.peek(),
+            )
         return ast.Section(
             name=name, range=rng, time=time, uses=body.uses,
             moves=body.moves, directives=body.directives, links=body.links,
+            phrase_per_line=body.phrase_per_line,
         )
 
     def _parse_group(self):
