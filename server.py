@@ -6,15 +6,29 @@ Endpoints:
   GET  /                    — the upload page (drag-and-drop + picker)
   GET  /health              — {"ok": true, ...}
   POST /jobs                — multipart: audio (required), lyrics
-                             (required), play (.play, optional),
+                             (optional but strongly recommended),
+                             play (.play, optional),
                              strat (.strat, optional), title (optional)
                              -> 202 {"job_id", "status": "queued"}.
+                             No lyrics means the lyric lines are
+                             built from whisper's own transcription
+                             (marked auto_transcribed, unreliable —
+                             the upload page warns up front).
                              A .play/.strat that fails DSL validation
                              is rejected here with 400 carrying the
                              same errors POST /dsl/validate returns —
                              no job is created and nothing is
                              transcribed. No play/strat means the job
                              proceeds exactly as before.
+  POST /jobs/{id}/render     — {playbook_dsl?, strategies?} ->
+                             202, renders the job's current playbook
+                             (manual render, Dec 8, 2026: nothing
+                             renders automatically anymore). The job
+                             must be ready_to_render (or done, for a
+                             re-render). strategies are [{name, dsl}]
+                             — each compiled here, workspace-first at
+                             render time. No playbook means the
+                             staged default plan renders.
   GET  /jobs                — list of jobs (id, title, status)
   GET  /jobs/{id}           — status.json for the job
   GET  /jobs/{id}/video     — the finished mp4 (409 until done)
@@ -46,8 +60,10 @@ Endpoints:
 
 Pipeline per job: transcribe (faster-whisper small) -> align lyrics
 -> staging plan (DSL compile when a .play/.strat was given, else the
-default fly-in/scale plan) -> render frames -> mux 1024x1024 h264.
-See worker.py and pipeline/. Jobs run one at a time on the box.
+default fly-in/scale plan) -> READY_TO_RENDER. Rendering is manual
+(Dec 8, 2026): POST /jobs/{id}/render with the playground's
+playbook, then render frames -> mux 1024x1024 h264. See worker.py
+and pipeline/. Jobs run one at a time on the box.
 
 Transcription cache (Dec 7, 2026): the uploaded audio is SHA256'd
 while it streams to disk and the hash is stored in job.json. The
@@ -79,20 +95,27 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.8.9")
+app = FastAPI(title="kinesys service", version="0.9.0")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
 # polls for the timeline. CORS is scoped to exactly those GETs —
-# the playground never POSTs to the service, so no cross-origin
-# write is opened. The audio element itself needs no CORS for
-# playback, but the fetch() calls do.
+# plus, since Dec 8 2026, the two cross-origin WRITES the
+# playground itself performs: POST /jobs (the upload page lives
+# on kinesys.casuconsulto.click now) and POST /jobs/{id}/render
+# (the playground's render button). Both writes, like the builder
+# chat, carry CORS headers only for the playground's own origin —
+# never "*". Any other origin gets no CORS headers (a browser
+# blocks the call); curl still works, same as unauthenticated
+# POST /jobs.
 import re as _re
 _CORS_PATHS = (_re.compile(r"^/jobs/[^/]+$"),
                _re.compile(r"^/jobs/[^/]+/song$"),
                _re.compile(r"^/jobs/[^/]+/audio$"),
                _re.compile(r"^/jobs/[^/]+/log$"),
                _re.compile(r"^/jobs/[^/]+/log/stream$"))
+_CORS_WRITE_PATHS = (_re.compile(r"^/jobs$"),
+                     _re.compile(r"^/jobs/[^/]+/render$"))
 
 # The builder chat is a cross-origin write, not a read: the
 # playground POSTs to it, so the preflight and the response carry
@@ -105,8 +128,11 @@ _PLAYGROUND_ORIGIN = "https://kinesys.casuconsulto.click"
 
 @app.middleware("http")
 async def _cors_playground_reads(request, call_next):
+    _is_write = (_BUILDER_PATH.match(request.url.path) is not None
+                 or any(p.match(request.url.path)
+                        for p in _CORS_WRITE_PATHS))
     if (request.method in ("POST", "OPTIONS")
-            and _BUILDER_PATH.match(request.url.path)
+            and _is_write
             and request.headers.get("origin") == _PLAYGROUND_ORIGIN):
         if request.method == "OPTIONS":
             from fastapi.responses import Response as _Response
@@ -245,7 +271,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.8.9",
+    return {"ok": True, "service": "kinesys", "version": "0.9.0",
             "queue": worker._job_queue.qsize()}
 
 
@@ -446,7 +472,7 @@ def list_jobs():
 @app.post("/jobs", status_code=202)
 async def create_job(
         audio: UploadFile = File(...),
-        lyrics: UploadFile = File(...),
+        lyrics: UploadFile = File(None),
         play: UploadFile = File(None),
         strat: UploadFile = File(None),
         title: str = Form(None)):
@@ -500,30 +526,51 @@ async def create_job(
                 f.write(chunk)
         if size == 0:
             raise HTTPException(400, "audio file is empty")
-        lyrics_bytes = await lyrics.read()
-        if not lyrics_bytes.strip():
-            raise HTTPException(400, "lyrics file is empty")
-        try:
-            lyrics_text = lyrics_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            raise HTTPException(400, "lyrics must be utf-8 text")
-        with open(os.path.join(input_dir, "lyrics.txt"), "w") as f:
-            f.write(lyrics_text)
+        # Lyrics are optional (Dec 8, 2026): strongly recommended
+        # on the upload page, but a job without them still runs —
+        # the worker builds the lyric lines from whisper's own
+        # transcription and marks the job auto_transcribed. An
+        # empty lyrics file counts as no lyrics, same as no file.
+        lyrics_text = None
+        if lyrics is not None and lyrics.filename:
+            lyrics_bytes = await lyrics.read()
+            if lyrics_bytes.strip():
+                try:
+                    lyrics_text = lyrics_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise HTTPException(400, "lyrics must be utf-8 text")
+                with open(os.path.join(input_dir, "lyrics.txt"), "w") as f:
+                    f.write(lyrics_text)
         for name, data in dsl_uploads:
             with open(os.path.join(input_dir, name), "wb") as f:
                 f.write(data)
         job_title = title or os.path.splitext(audio.filename or "untitled")[0]
+        # The cache key's prompt hash, recorded at upload: the
+        # worker and the song payload both use this instead of
+        # recomputing it from lyrics.txt — for a lyrics-less job
+        # the prompt is empty, and lyrics.txt afterwards holds
+        # whisper's segments, whose hash would be a different key.
+        from transcribe_upload import clean_prompt
+        from transcription_cache import prompt_sha256
         job = {"id": job_id, "title": job_title,
                "audio_file": "audio" + audio_ext,
                "audio_bytes": size,
                "audio_sha256": hasher.hexdigest(),
+               "prompt_sha256": prompt_sha256(
+                   clean_prompt(lyrics_text) if lyrics_text else ""),
+               "lyrics_provided": lyrics_text is not None,
+               "auto_transcribed": lyrics_text is None,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                            time.gmtime())}
         with open(os.path.join(job_dir, "job.json"), "w") as f:
             json.dump(job, f, indent=1)
         status = {"id": job_id, "title": job_title, "status": "queued",
                   "stage": "queued", "created_at": job["created_at"],
-                  "updated_at": job["created_at"]}
+                  "updated_at": job["created_at"],
+                  "auto_transcribed": job["auto_transcribed"],
+                  "lyrics_source": ("lyric-sheet"
+                                    if job["lyrics_provided"]
+                                    else "auto-transcription")}
         with open(os.path.join(job_dir, "status.json"), "w") as f:
             json.dump(status, f, indent=1)
         with open(os.path.join(job_dir, "log.txt"), "w") as f:
@@ -600,9 +647,17 @@ def _timeline(job_id, status):
                                              lookup_aligned,
                                              prompt_sha256)
             from transcribe_upload import clean_prompt
-            with open(os.path.join(JOBS_DIR, job_id, "input",
-                                   "lyrics.txt"), encoding="utf-8") as f:
-                prompt_sha = prompt_sha256(clean_prompt(f.read()))
+            # The prompt hash recorded at upload (Dec 8, 2026):
+            # recomputing it from lyrics.txt would miss for a
+            # lyrics-less job, whose lyrics.txt afterwards holds
+            # whisper's own segments, not the empty prompt the
+            # transcription was cached under.
+            prompt_sha = job.get("prompt_sha256")
+            if prompt_sha is None:
+                with open(os.path.join(JOBS_DIR, job_id, "input",
+                                       "lyrics.txt"),
+                          encoding="utf-8") as f:
+                    prompt_sha = prompt_sha256(clean_prompt(f.read()))
             text, aligned_prov = lookup_aligned(
                 default_db_path(), audio_sha, prompt_sha)
             aligned = text is not None
@@ -622,7 +677,10 @@ def _timeline(job_id, status):
         tr_detail = (f"{tr['source']} · "
                      f"{tr.get('seconds', '?')}s")
     if tr_detail:
-        tr_detail += " — timings only, your lyrics are already in hand"
+        tr_detail += (" — timings only, your lyrics are already in hand"
+                      if not status.get("auto_transcribed")
+                      else " — timings only, no lyric sheet, so the "
+                           "lines are whisper's auto-transcription")
 
     timeline = [
         {"id": 1, "label": "uploading",
@@ -646,7 +704,9 @@ def _timeline(job_id, status):
          "detail": (f"{counts.get('lines', 0)} lines · "
                     f"{counts.get('matched', 0)} matched"
                     if al_done else
-                    "matching the times to your lyric sheet"),
+                    "matching the times to your lyric sheet"
+                    if not status.get("auto_transcribed") else
+                    "lining up the auto-transcribed lines"),
          "state": worker_state("aligning")},
         {"id": 6, "label": "refined timings available",
          "detail": (f"whisperx · "
@@ -668,6 +728,117 @@ def get_job(job_id: str):
     out = dict(st)
     out["timeline"] = _timeline(job_id, st)
     return out
+
+
+class RenderStrategy(BaseModel):
+    name: str
+    dsl: str
+
+
+class RenderBody(BaseModel):
+    playbook_dsl: Optional[str] = None
+    strategies: Optional[list[RenderStrategy]] = None
+
+
+@app.post("/jobs/{job_id}/render", status_code=202)
+def render_job(job_id: str, body: RenderBody):
+    """Manual render (Dec 8, 2026): the playground's render button.
+    The job must be ready_to_render (timings + alignment + staging
+    in hand) or done (a re-render). The playbook DSL is compiled
+    here — a bad playbook 400s before anything is queued — and the
+    compiled plan overwrites the staged plan.json; each strategy
+    DSL is compiled the same way and stored in
+    render_strategies.json, workspace-first at render time. No
+    playbook means the staged plan renders (the default
+    fly-in/scale driver, or an uploaded .play/.strat). The render
+    itself runs on the worker queue, one job at a time, exactly
+    like prepare; the playground polls GET /jobs/{id} for
+    rendering -> done/failed and then GET /jobs/{id}/video."""
+    st = _job_or_404(job_id)
+    if st.get("status") not in ("ready_to_render", "done"):
+        raise HTTPException(
+            409, f"job {job_id} is {st.get('status')} — render only "
+                 "once the timings are ready")
+    plan = None
+    if body.playbook_dsl and body.playbook_dsl.strip():
+        result = _validate_dsl(body.playbook_dsl)
+        if not result["valid"]:
+            raise HTTPException(400, detail=result)
+        plan = result["normalized"]
+        if plan.get("kind") != "playbook":
+            raise HTTPException(400, detail={
+                "valid": False, "layers": 0,
+                "errors": ["playbook_dsl is not a playbook"],
+                "warnings": [], "normalized": None})
+    strats = {}
+    for s in (body.strategies or []):
+        if not s.dsl or not s.dsl.strip():
+            continue
+        result = _validate_dsl(s.dsl)
+        if not result["valid"]:
+            raise HTTPException(400, detail={**result, "file": s.name})
+        norm = result["normalized"]
+        if norm.get("kind") != "strategy":
+            raise HTTPException(400, detail={
+                "valid": False, "layers": 0,
+                "errors": [f"{s.name}: not a strategy"],
+                "warnings": [], "normalized": None, "file": s.name})
+        strats[norm.get("name") or s.name] = norm
+    if plan is not None:
+        # Every `use` in the playbook must resolve at render time:
+        # a playground strategy, or the system library. Catching
+        # an unknown name here 400s with the name in hand, instead
+        # of failing the render minutes in.
+        from dsl import system_library
+        system_names = set(system_library.list_system_strategies())
+        norm_names = {n.replace("-", " ") for n in strats}
+        norm_names |= {n.replace("-", " ") for n in system_names}
+        for use in _plan_uses(plan):
+            name = use.get("strategy", "")
+            ns = use.get("namespace")
+            if ns == "handle":
+                raise HTTPException(400, detail={
+                    "valid": False, "layers": 0,
+                    "errors": [f"use \"@{name}\" has no registry"],
+                    "warnings": [], "normalized": None})
+            if ns == "system":
+                if (name not in system_names
+                        and name.replace("-", " ") not in
+                        {n.replace("-", " ") for n in system_names}):
+                    raise HTTPException(400, detail={
+                        "valid": False, "layers": 0,
+                        "errors": [f"unknown system strategy \"{name}\""],
+                        "warnings": [], "normalized": None})
+            elif (name.replace("-", " ") not in norm_names
+                    and name not in strats
+                    and name not in system_names):
+                raise HTTPException(400, detail={
+                    "valid": False, "layers": 0,
+                    "errors": [f"unknown strategy \"{name}\" — no "
+                               "playground strategy defines it and it "
+                               "is not in the system library"],
+                    "warnings": [], "normalized": None})
+    job_dir = os.path.join(JOBS_DIR, job_id)
+    if plan is not None:
+        with open(os.path.join(job_dir, "plan.json"), "w") as f:
+            json.dump(plan, f, indent=1)
+    strats_path = os.path.join(job_dir, "render_strategies.json")
+    if strats:
+        with open(strats_path, "w") as f:
+            json.dump(strats, f, indent=1)
+    elif os.path.exists(strats_path):
+        os.remove(strats_path)
+    st["status"] = "rendering"
+    st["stage"] = "rendering"
+    st.setdefault("stages", {})["rendering"] = {
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    worker._write_status(job_id, st)
+    worker._log(job_id, f"render requested: "
+                        f"{'playbook' if plan is not None else 'staged plan'}"
+                        + (f", {len(strats)} playground strategies"
+                           if strats else "") + "\n")
+    worker.enqueue_render(job_id)
+    return {"job_id": job_id, "status": "rendering"}
 
 
 @app.get("/jobs/{job_id}/song")

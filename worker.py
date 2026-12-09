@@ -10,11 +10,17 @@ A job is a directory data/jobs/<id>/ with:
   plan.json     — compiled DSL plan, or the default staging plan
   video.mp4     — the finished render
 
-Stages: queued -> transcribing -> aligning -> staging -> rendering
--> done | failed. One job runs at a time (the t3.micro cannot do two);
-the rest wait in a FIFO queue. If the service restarts, any job left
-in a non-terminal stage is marked failed with "service restarted"
-rather than left stuck — a re-queue pass is a next-slice item.
+Stages: queued -> transcribing -> aligning -> staging
+-> ready_to_render. Rendering is MANUAL (Dec 8, 2026): nothing
+renders until the playground's render button calls
+POST /jobs/{id}/render, which runs rendering -> done. One job
+runs at a time (the t3.micro cannot do two); the rest wait in a
+FIFO queue. The queue holds tasks, {"kind": "prepare"|"render",
+"job_id": ...}, so a render waits behind a prepare and vice
+versa. If the service restarts, any job left in an active stage
+is marked failed with "service restarted" rather than left stuck
+— a re-queue pass is a next-slice item. ready_to_render is a
+resting state, not an interrupted one: it survives a restart.
 
 Transcription cache (Dec 7, 2026): before transcribing, the worker
 looks the audio's SHA256 (+ the initial-prompt hash, since whisper
@@ -173,15 +179,19 @@ def _stage_plan(job_id, status):
 
 
 def _transcribe_via_groq(job_id, status, audio, words, lyrics_text,
-                         audio_sha):
+                         audio_sha, lyrics_path=None):
     """Try the Groq path. Returns True when words.json was written
     from a Groq response (stage marked, source groq); False when
     Groq was skipped or failed — the caller falls back to local
     transcribe. Groq never fails a job. No prompt is sent to Groq
     (the lyric prompt makes it hallucinate — see
-    pipeline/groq_transcribe.py); lyrics_text is only checked here
-    so an unreadable lyric sheet still fails loudly via the local
-    path instead of producing timings for a job that cannot align."""
+    pipeline/groq_transcribe.py), so a lyrics-less job (lyrics_text
+    None because no sheet was uploaded) can use Groq exactly the
+    same way: the prompt was never part of the Groq call. The one
+    exception is a lyric sheet that exists but could not be read
+    (lyrics_path set, lyrics_text None): then Groq is skipped so
+    the local path fails loudly instead of producing timings for
+    a job that cannot align."""
     try:
         from groq_transcribe import (GroqError, groq_api_key,
                                      transcribe_via_groq)
@@ -193,7 +203,7 @@ def _transcribe_via_groq(job_id, status, audio, words, lyrics_text,
         _log(job_id, "--- groq skipped: GROQ_API_KEY is not set; "
                      "falling back to local transcribe ---\n")
         return False
-    if lyrics_text is None:
+    if lyrics_path is not None and lyrics_text is None:
         _log(job_id, "--- groq skipped: lyrics unreadable; "
                      "falling back to local transcribe ---\n")
         return False
@@ -227,9 +237,11 @@ def _transcribe_via_groq(job_id, status, audio, words, lyrics_text,
 
 
 def _transcribe_fresh(job_id, status, audio, lyrics, words, py):
-    _run_step(job_id, status, "transcribing",
-              [py, os.path.join(PIPELINE, "transcribe_upload.py"),
-               "--mp3", audio, "--lyrics", lyrics, "--out", words])
+    cmd = [py, os.path.join(PIPELINE, "transcribe_upload.py"),
+           "--mp3", audio, "--out", words]
+    if lyrics is not None:
+        cmd[2:2] = ["--lyrics", lyrics]
+    _run_step(job_id, status, "transcribing", cmd)
 
 
 def _transcribe(job_id, status, job, audio, lyrics, words, py):
@@ -260,17 +272,32 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
     if not audio_sha:
         audio_sha = sha256_file(audio)
     lyrics_text = None
-    try:
-        with open(lyrics, encoding="utf-8") as fh:
-            lyrics_text = fh.read()
-        prompt_sha = prompt_sha256(clean_prompt(lyrics_text))
-        cached_text, cached_from = lookup_raw(db_path, audio_sha,
-                                              prompt_sha)
-    except Exception as exc:  # noqa: BLE001 — cache must never fail a job
-        _log(job_id, f"--- transcription cache lookup failed ({exc}); "
-                     "transcribing fresh ---\n")
-        cached_text, cached_from, prompt_sha = None, None, None
-        lyrics_text = None
+    prompt_sha = None
+    if lyrics is not None:
+        try:
+            with open(lyrics, encoding="utf-8") as fh:
+                lyrics_text = fh.read()
+            prompt_sha = prompt_sha256(clean_prompt(lyrics_text))
+            cached_text, cached_from = lookup_raw(db_path, audio_sha,
+                                                  prompt_sha)
+        except Exception as exc:  # noqa: BLE001 — cache must never fail a job
+            _log(job_id, f"--- transcription cache lookup failed ({exc}); "
+                         "transcribing fresh ---\n")
+            cached_text, cached_from, prompt_sha = None, None, None
+            lyrics_text = None
+    else:
+        # Lyrics-less job (Dec 8, 2026): the cache key is the empty
+        # prompt — prompt_sha256("") — the same key the transcribe
+        # step stores under, so a re-upload of the same audio with
+        # no lyrics still hits the cache.
+        try:
+            prompt_sha = prompt_sha256("")
+            cached_text, cached_from = lookup_raw(db_path, audio_sha,
+                                                  prompt_sha)
+        except Exception as exc:  # noqa: BLE001
+            _log(job_id, f"--- transcription cache lookup failed ({exc}); "
+                         "transcribing fresh ---\n")
+            cached_text, cached_from, prompt_sha = None, None, None
     if cached_text is not None:
         # Aligned timings, when present, are what later jobs use
         # (Dec 7, 2026): the WhisperX align step refines the cached
@@ -307,7 +334,8 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
                         if use_aligned else "") + " ---\n")
         return
     if not _transcribe_via_groq(job_id, status, audio, words,
-                                lyrics_text, audio_sha):
+                                lyrics_text, audio_sha,
+                                lyrics_path=lyrics):
         _transcribe_fresh(job_id, status, audio, lyrics, words, py)
         status["stages"]["transcribing"]["cached"] = False
         status["stages"]["transcribing"]["source"] = "local"
@@ -357,10 +385,13 @@ def run_job(job_id):
     try:
         job = json.load(open(os.path.join(job_dir, "job.json")))
         audio = os.path.join(job_dir, "input", job["audio_file"])
-        lyrics = os.path.join(job_dir, "input", "lyrics.txt")
+        # Lyrics-less job (Dec 8, 2026): no lyrics.txt on disk, so
+        # transcribe runs with no prompt and the lyric lines are
+        # built from whisper's own segments afterwards (see below).
+        _lyrics_path = os.path.join(job_dir, "input", "lyrics.txt")
+        lyrics = _lyrics_path if os.path.exists(_lyrics_path) else None
         words = os.path.join(job_dir, "words.json")
         alignment = os.path.join(job_dir, "alignment.json")
-        video = os.path.join(job_dir, "video.mp4")
         py = sys.executable
 
         _transcribe(job_id, status, job, audio, lyrics, words, py)
@@ -391,6 +422,39 @@ def run_job(job_id):
                             "duration": round(wd["duration"], 2)}
         _write_status(job_id, status)
 
+        if lyrics is None:
+            # No lyric sheet: the lyric lines ARE whisper's own
+            # segments, one line per segment. This is the unreliable
+            # fallback oz specced (Dec 8, 2026) — the upload page
+            # warns the user up front — and it is marked as such
+            # everywhere the job surfaces, so the playground can
+            # show the same warning. Alignment then matches the
+            # sheet against the very words it came from, so the
+            # lines land on their sung times.
+            auto_lines = [s.get("text", "").strip()
+                          for s in wd.get("segments", [])]
+            auto_lines = [t for t in auto_lines if t]
+            if not auto_lines:
+                raise RuntimeError(
+                    "auto-transcription found no words to use as lyrics")
+            lyrics = os.path.join(job_dir, "input", "lyrics.txt")
+            with open(lyrics, "w", encoding="utf-8") as f:
+                f.write("\n".join(auto_lines) + "\n")
+            status["auto_transcribed"] = True
+            status["lyrics_source"] = "auto-transcription"
+            job["auto_transcribed"] = True
+            with open(os.path.join(job_dir, "job.json"), "w") as f:
+                json.dump(job, f, indent=1)
+            _log(job_id,
+                 "--- no lyric sheet: using whisper's own transcription "
+                 f"as the lyrics ({len(auto_lines)} lines) — unreliable, "
+                 "the uploader was warned ---\n")
+            _write_status(job_id, status)
+        else:
+            status["auto_transcribed"] = False
+            status["lyrics_source"] = "lyric-sheet"
+            _write_status(job_id, status)
+
         _run_step(job_id, status, "aligning",
                   [py, os.path.join(PIPELINE, "align_upload.py"),
                    "--lyrics", lyrics, "--words", words,
@@ -409,23 +473,77 @@ def run_job(job_id):
 
         _stage_plan(job_id, status)
 
-        # A job whose plan came from a compiled .play/.strat renders
-        # through the generic v2-plan renderer; a job with no plan
-        # keeps the default fly-in/scale driver.
-        if status.get("plan", {}).get("source"):
-            render_cmd = [py, os.path.join(PIPELINE, "render_plan.py"),
-                          "--words", words, "--alignment", alignment,
-                          "--audio", audio, "--out", video,
-                          "--font", FONT,
-                          "--plan", os.path.join(job_dir, "plan.json")]
-            strat_path = os.path.join(job_dir, "input", "strat.strat")
-            if os.path.exists(strat_path):
-                render_cmd += ["--strat", strat_path]
-        else:
-            render_cmd = [py, os.path.join(PIPELINE, "render_service.py"),
-                          "--words", words, "--alignment", alignment,
-                          "--audio", audio, "--out", video, "--font", FONT]
-        _run_step(job_id, status, "rendering", render_cmd)
+        # MANUAL RENDER (Dec 8, 2026): prepare stops here. Nothing
+        # renders until the playground's render button calls
+        # POST /jobs/{id}/render — see run_render below. The job
+        # rests in ready_to_render (a resting state: a service
+        # restart does not fail it) with timings, alignment and a
+        # staging plan all in hand.
+        status["status"] = "ready_to_render"
+        status["stage"] = "ready_to_render"
+        _write_status(job_id, status)
+        _log(job_id, "=== ready to render — waiting for a render "
+                     "request from the playground ===\n")
+    except Exception as exc:  # noqa: BLE001 — the job must fail, not hang
+        status["status"] = "failed"
+        status["stage"] = "failed"
+        status["error"] = str(exc)
+        _write_status(job_id, status)
+        _log(job_id, f"=== job failed: {exc} ===\n")
+
+
+def _render_cmd(job_id, job_dir, status, py):
+    """The render command for a job whose plan is already staged:
+    a compiled playbook renders through render_plan.py (with the
+    playground's custom strategies, when the render request sent
+    any), anything else through the default fly-in/scale driver."""
+    job = json.load(open(os.path.join(job_dir, "job.json")))
+    audio = os.path.join(job_dir, "input", job["audio_file"])
+    words = os.path.join(job_dir, "words.json")
+    alignment = os.path.join(job_dir, "alignment.json")
+    video = os.path.join(job_dir, "video.mp4")
+    plan_path = os.path.join(job_dir, "plan.json")
+    plan = {}
+    try:
+        with open(plan_path, encoding="utf-8") as f:
+            plan = json.load(f)
+    except (OSError, ValueError):
+        plan = {}
+    if plan.get("kind") == "playbook":
+        cmd = [py, os.path.join(PIPELINE, "render_plan.py"),
+               "--words", words, "--alignment", alignment,
+               "--audio", audio, "--out", video,
+               "--font", FONT, "--plan", plan_path]
+        strats_path = os.path.join(job_dir, "render_strategies.json")
+        if os.path.exists(strats_path):
+            cmd += ["--strats-json", strats_path]
+        # Legacy uploaded .strat (a .play uploaded with the job):
+        # still passed through, as before — the strategies dict
+        # from a playground render wins for any name it defines.
+        strat_path = os.path.join(job_dir, "input", "strat.strat")
+        if os.path.exists(strat_path):
+            cmd += ["--strat", strat_path]
+        return cmd
+    return [py, os.path.join(PIPELINE, "render_service.py"),
+            "--words", words, "--alignment", alignment,
+            "--audio", audio, "--out", video, "--font", FONT]
+
+
+def run_render(job_id):
+    """Render a ready job. Only called from the worker queue, after
+    POST /jobs/{id}/render validated the playbook and staged
+    plan.json (+ render_strategies.json) and set the status to
+    rendering. A re-render from done is the same path: the old
+    video.mp4 is overwritten."""
+    job_dir = _job_dir(job_id)
+    status = read_status(job_id)
+    if status is None:
+        return
+    try:
+        video = os.path.join(job_dir, "video.mp4")
+        py = sys.executable
+        _run_step(job_id, status, "rendering",
+                  _render_cmd(job_id, job_dir, status, py))
         # Render timing breakdown (0.8.7): the renderer writes
         # render-timing.json next to video.mp4 — per-phase timings
         # from inside the render itself (load / staging / frame
@@ -462,15 +580,28 @@ def run_job(job_id):
 
 def _worker_loop():
     while True:
-        job_id = _job_queue.get()
+        task = _job_queue.get()
         try:
-            run_job(job_id)
+            # Old callers put bare job ids on the queue; new ones
+            # put {"kind": ..., "job_id": ...}. Both mean prepare.
+            if isinstance(task, dict):
+                kind, job_id = task.get("kind", "prepare"), task["job_id"]
+            else:
+                kind, job_id = "prepare", task
+            if kind == "render":
+                run_render(job_id)
+            else:
+                run_job(job_id)
         finally:
             _job_queue.task_done()
 
 
 def enqueue(job_id):
-    _job_queue.put(job_id)
+    _job_queue.put({"kind": "prepare", "job_id": job_id})
+
+
+def enqueue_render(job_id):
+    _job_queue.put({"kind": "render", "job_id": job_id})
 
 
 def start_worker():
@@ -487,7 +618,11 @@ def mark_interrupted_failed():
         return
     for job_id in os.listdir(JOBS_DIR):
         status = read_status(job_id)
-        if status and status.get("status") not in ("done", "failed"):
+        # ready_to_render is a resting state (Dec 8, 2026): the
+        # job is done preparing and waiting for a render request,
+        # so a restart must not fail it. done/failed are terminal.
+        if status and status.get("status") not in (
+                "done", "failed", "ready_to_render"):
             status["status"] = "failed"
             status["stage"] = "failed"
             status["error"] = ("service restarted while this job was "

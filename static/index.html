@@ -71,7 +71,7 @@
       <input type="file" id="audio" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus">
     </div>
 
-    <label>lyric sheet — plain text, one sung line per line. [bracket] lines are section markers (skipped); [voice 1] / [voice 2] split two voices</label>
+    <label>lyric sheet — <strong>strongly recommended</strong>. plain text, one sung line per line. [bracket] lines are section markers (skipped); [voice 1] / [voice 2] split two voices. if you skip this we'll use auto-transcription instead, and it probably won't be right.</label>
     <div class="drop" id="drop-lyrics" tabindex="0">
       <span class="hint">drop lyrics here, or click to browse</span>
       <input type="file" id="lyrics" accept=".txt,.md,text/plain">
@@ -94,7 +94,7 @@
       </div>
     </div>
 
-    <button type="submit" id="submit" disabled>render my video</button>
+    <button type="submit" id="submit" disabled>upload and open the composer</button>
   </form>
 
   <div id="status">
@@ -110,7 +110,7 @@
     </div>
   </div>
 
-  <p class="note">slice 1: one job at a time on the box, so a render takes a few minutes (whisper timings + 24fps frames). the video renders with the default fly-in/scale strategy unless you attach a .play/.strat — then it renders from your playbook. timings are cached by audio, so a re-upload is instant, and the timings get refined in the background (whisperx) — the composer offers the refined timings when they land. no account needed yet.</p>
+  <p class="note">one job at a time on the box, so transcribing takes a few minutes. nothing renders automatically anymore: after the upload you go straight to the playbook composer, work on the playbook while the timings land, and hit render video when you're ready. the video renders from your playbook, or with the default fly-in/scale strategy if you didn't build one. timings are cached by audio, so a re-upload is instant, and the timings get refined in the background (whisperx) — the composer offers the refined timings when they land. no account needed yet.</p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -125,7 +125,7 @@ function wireDrop(dropId, inputId, key) {
       ? 'file: <span class="name"></span>'
       : drop.dataset.hint;
     if (f) drop.querySelector('.name').textContent = f.name + ' (' + Math.round(f.size / 1024) + ' KB)';
-    $('submit').disabled = !(files.audio && files.lyrics);
+    $('submit').disabled = !(files.audio);
   };
   drop.dataset.hint = drop.querySelector('.hint').innerHTML;
   drop.addEventListener('click', () => input.click());
@@ -253,43 +253,32 @@ async function poll(id) {
 
 $('form').addEventListener('submit', async e => {
   e.preventDefault();
-  if (!files.audio || !files.lyrics) return;
+  if (!files.audio) return;
   const fd = new FormData();
   fd.append('audio', files.audio);
-  fd.append('lyrics', files.lyrics);
+  if (files.lyrics) fd.append('lyrics', files.lyrics);
   if (files.play) fd.append('play', files.play);
   if (files.strat) fd.append('strat', files.strat);
   const t = $('title').value.trim();
   if (t) fd.append('title', t);
   $('submit').disabled = true;
   $('submit').textContent = 'uploading…';
-  // Show the timeline at once: stage 1 (uploading) is active while
-  // the POST is in flight, the rest pending until the job exists.
-  $('status').style.display = 'block';
-  $('jobid').textContent = '…';
-  $('stage').textContent = 'uploading';
-  renderTimeline({ stages: [
-    { id: 1, label: 'uploading', detail: 'sending your audio + lyrics up', state: 'active' },
-    { id: 2, label: 'transcribing', detail: '', state: 'pending' },
-    { id: 3, label: 'timings ready', detail: '', state: 'pending' },
-    { id: 4, label: 'refining timings', detail: '', state: 'pending' },
-    { id: 5, label: 'lining up your lyrics', detail: '', state: 'pending' },
-    { id: 6, label: 'refined timings available', detail: '', state: 'pending' },
-  ], composer_ready: false });
   try {
     const r = await fetch('/jobs', { method: 'POST', body: fd });
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || ('upload failed: ' + r.status));
-    $('submit').textContent = 'render my video';
-    poll(j.job_id);
-    startLog(j.job_id);
-    pollTimer = setInterval(() => poll(j.job_id), 3000);
+    // Straight to the playground: the timings, the alignment and
+    // the refined timings all land while you're already in there,
+    // and the video renders only when you hit render video.
+    window.location.href =
+      'https://kinesys.casuconsulto.click/playground?job=' +
+      encodeURIComponent(j.job_id);
   } catch (err) {
     $('status').style.display = 'block';
     $('stage').textContent = 'upload failed';
     $('err').textContent = String(err.message || err);
     $('submit').disabled = false;
-    $('submit').textContent = 'render my video';
+    $('submit').textContent = 'upload and open the composer';
   }
 });
 </script>

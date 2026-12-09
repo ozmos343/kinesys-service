@@ -37,6 +37,14 @@ def _job_key(job_dir):
     audio_sha = job.get("audio_sha256")
     if not audio_sha:
         return None, None
+    # The prompt hash recorded at upload time (Dec 8, 2026) is the
+    # cache key: for a lyrics-less job the prompt was empty, and
+    # the lyrics.txt on disk afterwards is whisper's own segments,
+    # whose prompt hash would be a different key and miss the
+    # aligned row. Fall back to recomputing from the sheet for
+    # jobs created before the hash was stored.
+    if job.get("prompt_sha256"):
+        return audio_sha, job["prompt_sha256"]
     try:
         from transcription_cache import prompt_sha256
         from transcribe_upload import clean_prompt
@@ -135,5 +143,9 @@ def build_song(job_id, job_dir, service_base):
         "timingsKind": timings_kind,
         "refinedAvailable": timings_kind == "aligned",
         "guardedWords": guarded_words,
+        # Lyrics-less job (Dec 8, 2026): the lines are whisper's
+        # own auto-transcription, unreliable by design — the
+        # playground shows the same warning the upload page gave.
+        "autoTranscribed": bool(job.get("auto_transcribed")),
     }
     return song, timings_kind

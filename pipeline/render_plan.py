@@ -487,7 +487,7 @@ def _fade_out(el, t0, dur=OUT_DUR):
 class Resolver:
     """Resolves `use` entries to compiled strategy JSON."""
 
-    def __init__(self, workspace_strat_path):
+    def __init__(self, workspace_strat_path, strats=None):
         self.workspace = None
         self.workspace_name = None
         if workspace_strat_path and os.path.exists(workspace_strat_path):
@@ -496,6 +496,16 @@ class Resolver:
                 src = fh.read()
             self.workspace = compile_source(src, filename="strat.strat")
             self.workspace_name = self.workspace.get("name")
+        # Playground render strategies (Dec 8, 2026): a dict of
+        # name -> compiled strategy JSON, from --strats-json. These
+        # are the section strategies as authored in the playground
+        # (they may share names with system strategies but carry
+        # the user's own spec), so they win over both the single
+        # workspace .strat and the system library.
+        self.strats = {}
+        for name, strat in (strats or {}).items():
+            if isinstance(strat, dict) and strat.get("kind") == "strategy":
+                self.strats[self._norm(str(name))] = strat
         from dsl import system_library
         self.system_library = system_library
 
@@ -520,8 +530,11 @@ class Resolver:
             strat = self.system_library.load_system_strategy(
                 name if name in names else self._norm(name))
         else:
-            # unqualified: workspace-first, then system (oz, Dec 4).
-            if (self.workspace is not None
+            # playground strategies first, then the single workspace
+            # .strat, then the system library (oz, Dec 4).
+            if self._norm(name) in self.strats:
+                strat = self.strats[self._norm(name)]
+            elif (self.workspace is not None
                     and (self.workspace_name == name
                          or self._norm(self.workspace_name or "")
                          == self._norm(name))):
@@ -533,7 +546,8 @@ class Resolver:
                         name if name in names else self._norm(name))
                 else:
                     raise RenderPlanError(
-                        f"unknown strategy \"{name}\" — no workspace "
+                        f"unknown strategy \"{name}\" — no playground "
+                        "strategy defines it, no workspace "
                         ".strat defines it and it is not in the system "
                         f"library ({', '.join(names)})")
         if version is not None and strat.get("version") != version:
@@ -544,6 +558,20 @@ class Resolver:
 
     def system_strategies(self):
         return self.system_library.list_system_strategies()
+
+
+def _load_strats(path):
+    """--strats-json: {name: compiled strategy JSON}, or {} when
+    absent. A bad file is a hard error — silently rendering with
+    the system library instead would stage the wrong moves."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise RenderPlanError(
+            f"strats file {path} is not a {{name: strategy}} object")
+    return data
 
 
 # ---------------------------------------------------------------- scope / target resolution
@@ -1899,6 +1927,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--plan", required=True)
     ap.add_argument("--strat", default=None)
+    ap.add_argument("--strats-json", default=None,
+                    help="JSON file: {name: compiled strategy} from a "
+                         "playground render request — workspace-first")
     ap.add_argument("--font", default=FONT_DEFAULT)
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=None)
@@ -1955,7 +1986,8 @@ def main():
                 ctx.section_of = lambda line_no: sec_of.get(line_no)
                 ctx.phrases = build_phrases(events, ctx.section_of)
 
-                resolver = Resolver(args.strat)
+                resolver = Resolver(args.strat,
+                                    _load_strats(args.strats_json))
                 apply_plan(ctx, plan, resolver)
             with clock.sub("staging", "fallback"):
                 fallback_word_elements(ctx)
