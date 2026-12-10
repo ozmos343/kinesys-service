@@ -2,12 +2,16 @@
 
 A job is a directory data/jobs/<id>/ with:
   input/audio.<ext>, input/lyrics.txt, input/play.play?, input/strat.strat?
+  input/assets/   — (0.9.8) video footage for section backgrounds,
+                  stored by bare filename; a playbook's `background`
+                  names one and the renderer resolves it here.
   job.json      — title, filenames, created_at
   status.json   — the live status (the API reads this file)
   log.txt       — appended stdout/stderr of every pipeline step
   words.json    — transcribe_upload.py output
   alignment.json — align_upload.py output
   plan.json     — compiled DSL plan, or the default staging plan
+  render_options.json — (0.9.8) --width/--height/--fps for one render
   video.mp4     — the finished render
 
 Stages: queued -> transcribing -> aligning -> staging
@@ -492,6 +496,28 @@ def run_job(job_id):
         _log(job_id, f"=== job failed: {exc} ===\n")
 
 
+def _render_size_flags(job_dir):
+    """(0.9.8) --width/--height/--fps for this render, from the
+    render request's render_options.json (POST /jobs/{id}/render
+    width/height/fps). A missing or unreadable file means the
+    defaults: the plan's `output`, else 1024x1024 @ 24fps. A bad
+    value in the file is ignored, never trusted — the endpoint
+    validated the numbers before writing them."""
+    opts_path = os.path.join(job_dir, "render_options.json")
+    try:
+        with open(opts_path) as f:
+            opts = json.load(f)
+    except (OSError, ValueError):
+        return []
+    flags = []
+    for flag, key in (("--width", "width"), ("--height", "height"),
+                      ("--fps", "fps")):
+        val = opts.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            flags += [flag, str(val)]
+    return flags
+
+
 def _render_cmd(job_id, job_dir, status, py):
     """The render command for a job whose plan is already staged:
     a compiled playbook renders through render_plan.py (with the
@@ -509,6 +535,7 @@ def _render_cmd(job_id, job_dir, status, py):
             plan = json.load(f)
     except (OSError, ValueError):
         plan = {}
+    size_flags = _render_size_flags(job_dir)
     if plan.get("kind") == "playbook":
         cmd = [py, os.path.join(PIPELINE, "render_plan.py"),
                "--words", words, "--alignment", alignment,
@@ -523,10 +550,17 @@ def _render_cmd(job_id, job_dir, status, py):
         strat_path = os.path.join(job_dir, "input", "strat.strat")
         if os.path.exists(strat_path):
             cmd += ["--strat", strat_path]
+        # (0.9.8) section backgrounds resolve their footage from
+        # the job's assets dir; the size flags override the plan's
+        # `output` for this render.
+        assets_dir = os.path.join(job_dir, "input", "assets")
+        if os.path.isdir(assets_dir):
+            cmd += ["--assets-dir", assets_dir]
+        cmd += size_flags
         return cmd
     return [py, os.path.join(PIPELINE, "render_service.py"),
             "--words", words, "--alignment", alignment,
-            "--audio", audio, "--out", video, "--font", FONT]
+            "--audio", audio, "--out", video, "--font", FONT] + size_flags
 
 
 def run_render(job_id):

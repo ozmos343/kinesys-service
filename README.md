@@ -32,8 +32,10 @@ the alternatives:
 |---|---|---|
 | GET | `/` | upload page (drag-and-drop + picker) |
 | GET | `/health` | `{"ok": true, ...}` |
-| POST | `/jobs` | multipart: `audio` (required), `lyrics` (optional but strongly recommended), `play` (.play, optional), `strat` (.strat, optional), `title` (optional) -> 202 `{"job_id", "status": "queued"}`. No lyrics means the lyric lines are built from whisper's own transcription, marked `auto_transcribed` (unreliable — the upload page warns up front). |
-| POST | `/jobs/{id}/render` | `{playbook_dsl?, strategies?}` -> 202. Manual render: the job must be `ready_to_render` (or `done`, for a re-render). Strategies are `[{name, dsl}]`, compiled here, workspace-first at render time. No playbook means the staged plan renders. |
+| POST | `/jobs` | multipart: `audio` (required), `lyrics` (optional but strongly recommended), `play` (.play, optional), `strat` (.strat, optional), `title` (optional), `assets` (0.9.8: video files for section backgrounds, stored in `input/assets/` by bare filename) -> 202 `{"job_id", "status": "queued"}`. No lyrics means the lyric lines are built from whisper's own transcription, marked `auto_transcribed` (unreliable — the upload page warns up front). |
+| POST | `/jobs/{id}/assets` | (0.9.8) multipart: `assets` — add video footage to an existing job (409 while it is rendering). A playbook's `background` names an asset by bare filename; the renderer resolves it from `input/assets/`. |
+| GET | `/jobs/{id}/assets` | (0.9.8) the job's assets (name, bytes). |
+| POST | `/jobs/{id}/render` | `{playbook_dsl?, strategies?, width?, height?, fps?}` -> 202. Manual render: the job must be `ready_to_render` (or `done`, for a re-render). Strategies are `[{name, dsl}]`, compiled here, workspace-first at render time. No playbook means the staged plan renders. `width`/`height`/`fps` (0.9.8) override the playbook's `output` for this render only. |
 | GET | `/jobs` | list of jobs |
 | GET | `/jobs/{id}` | status (stage, counts, plan, error) |
 | GET | `/jobs/{id}/video` | finished mp4 (409 until done) |
@@ -68,9 +70,18 @@ the alternatives:
 4. **render** — `pipeline/render_service.py`: generic version of the
    proven `render_flyin_scale.py` (demo_song, 9/9 frame checks):
    center-stack fly-in + scale tween, one word at a time, 0.3s fixed
-   IN, voice colors oz white / aux gold / solo white. Frames piped
-   to ffmpeg: **1024×1024, h264 crf 20, aac 192k** — the same output
-   spec as the proven renders.
+   IN, voice colors oz white / aux gold / solo white. A compiled
+   playbook renders through `pipeline/render_plan.py` instead. Frames
+   piped to ffmpeg: **h264 crf 20, aac 192k** — the same output spec
+   as the proven renders. The stage size is parameterized (0.9.8):
+   a playbook's `output W x H [, F fps]`, or `width`/`height`/`fps`
+   on the render request, else the original 1024×1024 @ 24fps.
+   A section may carry a `background` — footage (or a generative
+   animation) under the type, from a job asset by bare filename
+   (`pipeline/background.py`: footage/sample/clip, contain fit,
+   seeded deterministic sampling with a transmission glitch).
+   See `pipeline/dsl/dsl-spec-2026-12-04.md` (0.9.8 section) and
+   `pipeline/dsl/examples/background.play`.
 
 Jobs run **one at a time** (the t3.micro has 909Mi RAM; whisper
 small needs the 2GB swapfile `deploy.sh` creates). The rest wait in

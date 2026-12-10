@@ -8,7 +8,10 @@ Endpoints:
   POST /jobs                — multipart: audio (required), lyrics
                              (optional but strongly recommended),
                              play (.play, optional),
-                             strat (.strat, optional), title (optional)
+                             strat (.strat, optional), title (optional),
+                             assets (0.9.8: video files for section
+                             backgrounds, stored in input/assets/ by
+                             bare filename)
                              -> 202 {"job_id", "status": "queued"}.
                              No lyrics means the lyric lines are
                              built from whisper's own transcription
@@ -20,7 +23,14 @@ Endpoints:
                              no job is created and nothing is
                              transcribed. No play/strat means the job
                              proceeds exactly as before.
-  POST /jobs/{id}/render     — {playbook_dsl?, strategies?} ->
+  POST /jobs/{id}/assets     — (0.9.8) multipart: assets — add video
+                             footage to an existing job (409 while it
+                             is rendering). A playbook's `background`
+                             names an asset by bare filename; the
+                             renderer resolves it from input/assets/.
+  GET  /jobs/{id}/assets     — (0.9.8) the job's assets (name, bytes).
+  POST /jobs/{id}/render     — {playbook_dsl?, strategies?, width?,
+                             height?, fps?} ->
                              202, renders the job's current playbook
                              (manual render, Dec 8, 2026: nothing
                              renders automatically anymore). The job
@@ -28,7 +38,9 @@ Endpoints:
                              re-render). strategies are [{name, dsl}]
                              — each compiled here, workspace-first at
                              render time. No playbook means the
-                             staged default plan renders.
+                             staged default plan renders. width/
+                             height/fps (0.9.8) override the plan's
+                             `output` for this render only.
   GET  /jobs                — list of jobs (id, title, status)
   GET  /jobs/{id}           — status.json for the job
   GET  /jobs/{id}/video     — the finished mp4 (409 until done)
@@ -95,7 +107,16 @@ STATIC_DIR = os.path.join(HERE, "static")
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus"}
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
-app = FastAPI(title="kinesys service", version="0.9.7")
+# (0.9.8) job assets: video footage for section backgrounds. A
+# playbook names an asset by its bare filename and the renderer
+# resolves it from the job's input/assets/ — so the asset must be a
+# video file, at most 500MB each, at most 10 per job, and never a
+# path (the same bare-filename rule the DSL enforces).
+VIDEO_ASSET_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+MAX_ASSET_BYTES = 500 * 1024 * 1024
+MAX_ASSETS = 10
+
+app = FastAPI(title="kinesys service", version="0.9.8")
 
 # The playground (kinesys.casuconsulto.click) reads job data
 # cross-origin: the song payload, the audio, and the job status it
@@ -271,7 +292,7 @@ def _startup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "kinesys", "version": "0.9.7",
+    return {"ok": True, "service": "kinesys", "version": "0.9.8",
             "queue": worker._job_queue.qsize()}
 
 
@@ -475,6 +496,7 @@ async def create_job(
         lyrics: UploadFile = File(None),
         play: UploadFile = File(None),
         strat: UploadFile = File(None),
+        assets: Optional[list[UploadFile]] = File(None),
         title: str = Form(None)):
     audio_ext = os.path.splitext(audio.filename or "")[1].lower()
     if audio_ext not in AUDIO_EXTS:
@@ -544,6 +566,23 @@ async def create_job(
         for name, data in dsl_uploads:
             with open(os.path.join(input_dir, name), "wb") as f:
                 f.write(data)
+        # (0.9.8) job assets: video footage for section backgrounds,
+        # stored in input/assets/ by bare filename. Streamed to disk
+        # in 1MB chunks like the audio — a 500MB asset must never sit
+        # whole in memory on the t3.micro. A bad asset 400s before
+        # the job is enqueued, so no job is created for it.
+        asset_names = []
+        if assets:
+            if len(assets) > MAX_ASSETS:
+                raise HTTPException(
+                    400, f"at most {MAX_ASSETS} assets per job")
+            assets_dir = os.path.join(input_dir, "assets")
+            os.makedirs(assets_dir, exist_ok=True)
+            for up in assets:
+                if not up.filename:
+                    continue
+                asset_names.append(
+                    await _store_asset(assets_dir, up, asset_names))
         job_title = title or os.path.splitext(audio.filename or "untitled")[0]
         # The cache key's prompt hash, recorded at upload: the
         # worker and the song payload both use this instead of
@@ -560,6 +599,7 @@ async def create_job(
                    clean_prompt(lyrics_text) if lyrics_text else ""),
                "lyrics_provided": lyrics_text is not None,
                "auto_transcribed": lyrics_text is None,
+               "assets": asset_names,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                            time.gmtime())}
         with open(os.path.join(job_dir, "job.json"), "w") as f:
@@ -568,6 +608,7 @@ async def create_job(
                   "stage": "queued", "created_at": job["created_at"],
                   "updated_at": job["created_at"],
                   "auto_transcribed": job["auto_transcribed"],
+                  "assets": asset_names,
                   "lyrics_source": ("lyric-sheet"
                                     if job["lyrics_provided"]
                                     else "auto-transcription")}
@@ -588,6 +629,127 @@ def _job_or_404(job_id):
     if st is None:
         raise HTTPException(404, f"no job {job_id}")
     return st
+
+
+def _safe_asset_name(filename):
+    """(0.9.8) an asset is named by its bare filename — the same
+    rule the DSL enforces on `background` names, so an uploaded
+    asset is always nameable in a playbook. A path is rejected,
+    not silently re-based: a silently renamed asset would leave
+    the playbook naming a file that is not there."""
+    name = filename or ""
+    if not name or name in (".", "..") or "/" in name \
+            or "\\" in name or name.startswith("."):
+        raise HTTPException(
+            400, f"asset name {filename!r} is not a bare filename — "
+                 "upload the file itself, not a path")
+    return name
+
+
+async def _store_asset(assets_dir, up, taken_names):
+    """(0.9.8) store one uploaded asset in the job's assets dir,
+    streamed in 1MB chunks. Returns the stored bare name. A bad
+    asset (wrong type, empty, over the 500MB cap, duplicate name)
+    400s and leaves no partial file behind."""
+    name = _safe_asset_name(up.filename)
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in VIDEO_ASSET_EXTS:
+        raise HTTPException(
+            400, f"asset {name!r} is not a video file — assets must "
+                 f"be one of {sorted(VIDEO_ASSET_EXTS)}")
+    if name in taken_names:
+        raise HTTPException(400, f"duplicate asset name {name!r}")
+    path = os.path.join(assets_dir, name)
+    size = 0
+    try:
+        with open(path, "wb") as f:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_ASSET_BYTES:
+                    raise HTTPException(
+                        400, f"asset {name!r} is over the 500MB cap")
+                f.write(chunk)
+    except HTTPException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    if size == 0:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise HTTPException(400, f"asset {name!r} is empty")
+    return name
+
+
+@app.post("/jobs/{job_id}/assets", status_code=201)
+async def add_job_assets(job_id: str,
+                         assets: list[UploadFile] = File(...)):
+    """(0.9.8) add video footage to an existing job — for footage
+    that arrives after the job was created. 409 while the job is
+    rendering (the renderer reads the assets dir); any other state
+    is fine, since no prepare stage reads assets. Returns the job's
+    full asset list."""
+    st = _job_or_404(job_id)
+    if st.get("status") == "rendering":
+        raise HTTPException(
+            409, f"job {job_id} is rendering — add assets once it "
+                 "finishes")
+    if not assets:
+        raise HTTPException(400, "no assets uploaded")
+    if len(assets) > MAX_ASSETS:
+        raise HTTPException(400, f"at most {MAX_ASSETS} assets per job")
+    job_dir = os.path.join(JOBS_DIR, job_id)
+    try:
+        with open(os.path.join(job_dir, "job.json")) as f:
+            job = json.load(f)
+    except (OSError, ValueError):
+        job = {}
+    names = list(job.get("assets") or [])
+    if len(names) + len([a for a in assets if a.filename]) > MAX_ASSETS:
+        raise HTTPException(
+            400, f"at most {MAX_ASSETS} assets per job")
+    assets_dir = os.path.join(job_dir, "input", "assets")
+    os.makedirs(assets_dir, exist_ok=True)
+    try:
+        for up in assets:
+            if not up.filename:
+                continue
+            names.append(await _store_asset(assets_dir, up, names))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a bad upload must 400
+        raise HTTPException(400, f"could not store asset: {exc}")
+    job["assets"] = names
+    with open(os.path.join(job_dir, "job.json"), "w") as f:
+        json.dump(job, f, indent=1)
+    st["assets"] = names
+    worker._write_status(job_id, st)
+    return {"job_id": job_id, "assets": names}
+
+
+@app.get("/jobs/{job_id}/assets")
+def list_job_assets(job_id: str):
+    """(0.9.8) the job's assets: the bare names a playbook's
+    `background` may name, with sizes."""
+    _job_or_404(job_id)
+    try:
+        with open(os.path.join(JOBS_DIR, job_id, "job.json")) as f:
+            job = json.load(f)
+    except (OSError, ValueError):
+        job = {}
+    out = []
+    for name in job.get("assets") or []:
+        path = os.path.join(JOBS_DIR, job_id, "input", "assets", name)
+        out.append({"name": name,
+                    "bytes": (os.path.getsize(path)
+                              if os.path.exists(path) else None)})
+    return {"job_id": job_id, "assets": out}
 
 
 # ---- Upload status timeline (Dec 7, 2026) ----
@@ -738,6 +900,13 @@ class RenderStrategy(BaseModel):
 class RenderBody(BaseModel):
     playbook_dsl: Optional[str] = None
     strategies: Optional[list[RenderStrategy]] = None
+    # (0.9.8) output size for this render only: wins over the
+    # playbook's `output`, which wins over the 1024x1024 @ 24fps
+    # default. Stored in render_options.json for the worker; a
+    # render with no options removes a stale one.
+    width: Optional[int] = None
+    height: Optional[int] = None
+    fps: Optional[int] = None
 
 
 @app.post("/jobs/{job_id}/render", status_code=202)
@@ -828,6 +997,26 @@ def render_job(job_id: str, body: RenderBody):
             json.dump(strats, f, indent=1)
     elif os.path.exists(strats_path):
         os.remove(strats_path)
+    # (0.9.8) output size for this render only, validated here so a
+    # bad size 400s before anything is queued.
+    options = {}
+    for what, val, lo, hi in (("width", body.width, 64, 4096),
+                              ("height", body.height, 64, 4096),
+                              ("fps", body.fps, 1, 60)):
+        if val is not None:
+            if not lo <= val <= hi:
+                raise HTTPException(400, detail={
+                    "valid": False, "layers": 0,
+                    "errors": [f"output {what} must be a whole number "
+                               f"from {lo} to {hi} — got {val}"],
+                    "warnings": [], "normalized": None})
+            options[what] = val
+    opts_path = os.path.join(job_dir, "render_options.json")
+    if options:
+        with open(opts_path, "w") as f:
+            json.dump(options, f, indent=1)
+    elif os.path.exists(opts_path):
+        os.remove(opts_path)
     st["status"] = "rendering"
     st["stage"] = "rendering"
     st.setdefault("stages", {})["rendering"] = {
@@ -836,7 +1025,9 @@ def render_job(job_id: str, body: RenderBody):
     worker._log(job_id, f"render requested: "
                         f"{'playbook' if plan is not None else 'staged plan'}"
                         + (f", {len(strats)} playground strategies"
-                           if strats else "") + "\n")
+                           if strats else "")
+                        + (f", output {options}" if options else "")
+                        + "\n")
     worker.enqueue_render(job_id)
     return {"job_id": job_id, "status": "rendering"}
 
@@ -1088,6 +1279,12 @@ def _validate_dsl(dsl_text):
     Deviation, stated honestly: gigglebitch validates with compile +
     a 128px dry-run render, but kinesys has no audio or word timings
     at validate time, so there is no frame dry-run.
+    (0.9.8) a playbook's `background` asset names are NOT checked
+    against the job's uploaded assets here: an asset may arrive
+    after the playbook (POST /jobs/{id}/assets), so existence is
+    checked at render time, where a missing asset fails the job
+    with the asset named. The parser does check the name shape
+    (bare filename, never a path).
     """
     from dsl import compile_source, DSLError
     try:
