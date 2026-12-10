@@ -2,13 +2,14 @@
 
 Reads a compiled v2 staging plan (``format: kinetic-staging-plan``,
 ``format_version: 2``) plus word timings + line alignment and renders
-the video (1024x1024, h264 crf 20, aac 192k, 24fps) — the same output
-spec as render_service.py, which stays the fallback when a job has no
-plan. CLI shape mirrors render_service.py::
+the video (h264 crf 20, aac 192k) — the same output spec as
+render_service.py, which stays the fallback when a job has no plan.
+CLI shape mirrors render_service.py::
 
   render_plan.py --words PATH --alignment PATH --audio PATH --out PATH
       --plan PATH [--strat PATH] [--font PATH] [--start S] [--end E]
-      [--validate]
+      [--validate] [--width W] [--height H] [--fps F]
+      [--assets-dir DIR]
 
 --plan is the compiled plan JSON (a playbook or a single strategy).
 --strat is the job's uploaded .strat file, if any: an unqualified
@@ -16,6 +17,15 @@ plan. CLI shape mirrors render_service.py::
 system library. ``@system/name`` resolves to the built-in library
 (error if unknown, naming what is in it); ``@handle/name`` is an error
 (no registry in the service yet).
+
+Output size (0.9.8): the stage is parameterized, not hardcoded. A
+playbook may declare ``output W x H [, F fps]``; --width/--height/
+--fps on the command line win over it; without either the stage is
+the original 1024x1024 @ 24fps. Layout constants scale from the
+1024 originals, so the default render is exactly the old stage.
+--assets-dir is the job's assets directory: a section background
+names its footage by bare filename and the renderer resolves it
+there (see pipeline/background.py).
 
 Value interpretations (the DSL spec leaves these to the renderer):
   position  — from/to are pixel offsets from the element's slot
@@ -159,6 +169,22 @@ Coverage matrix (v0.2 feature -> status):
                                                 upright, flip for a
                                                 smile; 0.8.3, flip 0.8.4)
   build persist section / song / phrase         implemented
+  output size / fps (0.9.8)                     implemented (a playbook's
+                                                `output W x H [, F fps]`,
+                                                or --width/--height/--fps;
+                                                layout constants scale
+                                                from the 1024 originals,
+                                                so the default is exactly
+                                                the old stage)
+  section background (0.9.8)                    implemented (footage /
+                                                sample / clip under the
+                                                type, contain fit, dim;
+                                                animation resolves
+                                                through the registry —
+                                                ERROR when unregistered;
+                                                missing asset is a clean
+                                                error at staging, never
+                                                a crash mid-render)
   layout line / center-stack / structure        implemented
   layout pun                                    ERROR (needs asset)
   granularity word / line / char                implemented
@@ -192,6 +218,7 @@ sys.path.insert(0, HERE)
 from kinetic import (Element, Renderer, Tween, EASINGS, fit_font_size,
                      text_image, split_word_to_letters, partition_times,
                      spawn_dust, spawn_ring)
+from background import BackgroundError, cleanup_tmpdir
 from render_timing import RenderClock
 from PIL import ImageFont
 
@@ -201,6 +228,41 @@ W, H, FPS = 1024, 1024, 24
 BASE_FONT = 150
 MAX_WIDTH = 920
 MAX_ROWS_H = 620
+
+
+def configure_output(width, height, fps):
+    """(0.9.8) parameterize the stage: the output size and frame
+    rate, from the plan's `output` or the CLI flags (which win).
+    The layout constants scale from the 1024x1024 originals, so
+    the default is exactly the old stage: MAX_WIDTH 920, MAX_ROWS_H
+    620, BASE_FONT 150. A hand-written plan carrying an insane size
+    is rejected here, not silently clamped."""
+    global W, H, FPS, BASE_FONT, MAX_WIDTH, MAX_ROWS_H
+    for what, val, lo, hi in (("width", width, 64, 4096),
+                              ("height", height, 64, 4096),
+                              ("fps", fps, 1, 60)):
+        if not isinstance(val, int) or isinstance(val, bool) \
+                or not lo <= val <= hi:
+            raise RenderPlanError(
+                f"output {what} must be a whole number from {lo} to "
+                f"{hi} — got {val!r}")
+    W, H, FPS = width, height, fps
+    BASE_FONT = max(24, int(150 * min(W, H) / 1024))
+    MAX_WIDTH = int(W * 920 / 1024)
+    MAX_ROWS_H = int(H * 620 / 1024)
+
+
+def output_from_plan(plan, cli_width, cli_height, cli_fps):
+    """(0.9.8) the stage size for a job: CLI flags win over the
+    plan's `output`, which wins over the 1024x1024 @ 24fps default.
+    A partial CLI override (only --width) fills the rest from the
+    plan, then the default."""
+    out = plan.get("output") or {}
+    width = cli_width if cli_width is not None else out.get("width", 1024)
+    height = cli_height if cli_height is not None \
+        else out.get("height", 1024)
+    fps = cli_fps if cli_fps is not None else out.get("fps", 24)
+    return width, height, fps
 OUT_DUR = 0.12
 LINGER = 0.35
 PHRASE_GAP = 1.5
@@ -368,6 +430,11 @@ class Ctx:
         self._structure_clear = None
         self.notes = []
         self._split_lines = set()  # lines split to words (0.9.6)
+        # (0.9.8) section backgrounds: [{"start", "end", "spec",
+        # "section"}] — collected by apply_section from each
+        # section's `background`, in section order. The compositor
+        # is built from this after staging.
+        self.backgrounds = []
 
     def note(self, msg):
         self.notes.append(msg)
@@ -1988,11 +2055,14 @@ def apply_section(ctx, section, resolver):
         lo, hi = rng["lines"]
         lines = list(range(lo, hi + 1))
         section_end = None
+        section_start = None
         for ln in lines:
             span = ctx.line_span(ln)
             if span:
                 section_end = span[1] if section_end is None \
                     else max(section_end, span[1])
+                section_start = span[0] if section_start is None \
+                    else min(section_start, span[0])
     elif tm is not None:
         # A line claimed by a range section belongs to that section:
         # a time-only section must not re-bind it (0.8.8, D1 — the
@@ -2003,12 +2073,26 @@ def apply_section(ctx, section, resolver):
                  if ln["start"] < tm["end"] and ln["end"] > tm["start"]
                  and ctx.section_of(ln["line"]) is None]
         section_end = tm["end"]
+        section_start = tm["start"]
     else:
         lines = [ln["line"] for ln in ctx.lines]
         section_end = ctx.duration
+        section_start = 0.0
     words = []
     for ln in lines:
         words.extend(ctx.words_by_line.get(ln, []))
+    # (0.9.8) a section background: the layer's window is the
+    # section's own span — its first line's start to its end for a
+    # range section, the time range for a time-only section. The
+    # layer itself is built after staging (build_backgrounds), so a
+    # missing asset fails the job before any frame renders.
+    bg = section.get("background")
+    if bg is not None:
+        ctx.backgrounds.append({
+            "start": section_start if section_start is not None else 0.0,
+            "end": section_end if section_end is not None
+            else ctx.duration,
+            "spec": bg, "section": name})
     print(f"  section {name}: lines {lines[0] if lines else '-'}"
           f"..{lines[-1] if lines else '-'} ({len(words)} words)",
           flush=True)
@@ -2199,6 +2283,29 @@ def finalize_elements(ctx):
 
 
 # ---------------------------------------------------------------- main
+def build_backgrounds(ctx, assets_dir, tmp_parent):
+    """(0.9.8) one compositor for the job's section backgrounds, or
+    (None, None) when the plan has none. Layers are constructed here
+    — at staging, before the frame loop — so a missing asset, an
+    unreadable video, or an unknown animation source fails the job
+    fast with the asset/source named. The temp dir holds sampled
+    frames as JPEGs (see background.py); it lives next to --out and
+    is removed after the render."""
+    if not ctx.backgrounds:
+        return None, None
+    import tempfile
+
+    from background import BackgroundCompositor
+    tmpdir = tempfile.mkdtemp(prefix="kinesys-bg-", dir=tmp_parent)
+    try:
+        comp = BackgroundCompositor(ctx.backgrounds, assets_dir,
+                                    W, H, FPS, tmpdir)
+    except Exception:
+        cleanup_tmpdir(tmpdir)
+        raise
+    return comp, tmpdir
+
+
 def palette_colors(plan):
     pal = plan.get("palette") or {}
     colors = dict(DEFAULT_COLORS)
@@ -2242,6 +2349,19 @@ def main():
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--validate", action="store_true",
                     help="render 12 sample frames to /tmp and exit")
+    ap.add_argument("--width", type=int, default=None,
+                    help="(0.9.8) output width px; wins over the "
+                         "plan's `output`")
+    ap.add_argument("--height", type=int, default=None,
+                    help="(0.9.8) output height px; wins over the "
+                         "plan's `output`")
+    ap.add_argument("--fps", type=int, default=None,
+                    help="(0.9.8) output frame rate; wins over the "
+                         "plan's `output`")
+    ap.add_argument("--assets-dir", default=None,
+                    help="(0.9.8) the job's assets directory: a "
+                         "section background names its footage by "
+                         "bare filename and it is resolved here")
     args = ap.parse_args()
 
     if not os.path.exists(args.font):
@@ -2252,6 +2372,8 @@ def main():
     # render-timing.json next to --out and merged into the job
     # status by the worker — see pipeline/render_timing.py.
     clock = RenderClock(args.out, "render_plan")
+    compositor = None
+    bg_tmpdir = None
     try:
         with clock.phase("load"):
             words_data = json.load(open(args.words))
@@ -2263,6 +2385,12 @@ def main():
                     f"plan is not a v2 staging plan: format="
                     f"{plan.get('format')} version="
                     f"{plan.get('format_version')}")
+            # (0.9.8) the stage size: CLI flags win over the plan's
+            # `output`, which wins over the 1024x1024 @ 24fps
+            # default. This runs before staging because the layout
+            # (phrase rows, font fit) reads the derived constants.
+            configure_output(*output_from_plan(
+                plan, args.width, args.height, args.fps))
             duration = words_data["duration"]
             whisper_words = words_data["words"]
             events = align_data["events"]
@@ -2321,73 +2449,110 @@ def main():
                   f"staged_words={len(ctx.word_elements)}", flush=True)
             if ctx.notes:
                 print(f"notes: {len(ctx.notes)} (see log)", flush=True)
-    except RenderPlanError as exc:
+            with clock.sub("staging", "backgrounds"):
+                # (0.9.8) layers are built now, before the frame
+                # loop, so a missing asset fails the job here with
+                # the asset named — not minutes into the render.
+                compositor, bg_tmpdir = build_backgrounds(
+                    ctx, args.assets_dir,
+                    os.path.dirname(os.path.abspath(args.out)))
+                if compositor is not None:
+                    print(f"backgrounds: {len(ctx.backgrounds)} "
+                          f"section layer(s)", flush=True)
+    except (RenderPlanError, BackgroundError) as exc:
+        # a background failure (missing asset, unreadable video,
+        # unknown animation source) is a clean job failure with the
+        # cause named, the same as an unsupported plan feature.
         print(f"render_plan: unsupported: {exc}", file=sys.stderr)
         return 1
 
     renderer = Renderer(W, H, FPS, bg=(0, 0, 0))
     t_end = args.end if args.end is not None else duration
 
-    if args.validate:
-        import numpy as np
-        for t in (5.0, 20.0, 60.0, 80.0, 105.0, 130.0, 160.0, 175.0,
-                  200.0, 225.0, 240.0, 260.0):
-            frame = renderer.frame(t, ctx.elements)
-            frame.save(f"/tmp/plan_val_{int(t)}.png")
-            a = np.array(frame.convert("RGB")).astype(int)
-            ink = int((a.sum(axis=2) > 30).sum())
-            print(f"  t={t}: ink_px={ink}", flush=True)
-        print("validate ok", flush=True)
-        return 0
+    # (0.9.8) the compositor owns ffmpeg pipes and a temp dir of
+    # sampled frames: both are closed/removed here whatever the
+    # render does, including the validate early-return.
+    proc = None
+    try:
+        if args.validate:
+            import numpy as np
+            for t in (5.0, 20.0, 60.0, 80.0, 105.0, 130.0, 160.0, 175.0,
+                      200.0, 225.0, 240.0, 260.0):
+                bg_img, _key = compositor.frame_at(t) \
+                    if compositor is not None else (None, None)
+                frame = renderer.frame(t, ctx.elements, bg_image=bg_img)
+                frame.save(f"/tmp/plan_val_{int(t)}.png")
+                a = np.array(frame.convert("RGB")).astype(int)
+                ink = int((a.sum(axis=2) > 30).sum())
+                print(f"  t={t}: ink_px={ink}", flush=True)
+            print("validate ok", flush=True)
+            return 0
 
-    cmd = ["ffmpeg", "-y", "-v", "error",
-           "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s:v", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-           "-i", args.audio,
-           "-map", "0:v", "-map", "1:a",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-crf", "20", "-preset", "medium",
-           "-c:a", "aac", "-b:a", "192k",
-           "-shortest", "-movflags", "+faststart", args.out]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    t0 = time.time()
-    n_frames = int(math.ceil((t_end - args.start) * FPS))
-    last_key = None
-    last_bytes = None
-    rendered = reused = 0
-    clock.loop_start(n_frames)
-    with clock.phase("frame_loop"):
-        for f in range(n_frames):
-            t = args.start + f / FPS
-            k0 = time.perf_counter()
-            key = renderer.state_key(t, ctx.elements)
-            k1 = time.perf_counter()
-            if key == last_key and last_bytes is not None:
-                w0 = time.perf_counter()
-                proc.stdin.write(last_bytes)
-                clock.note_frame(k1 - k0, 0.0,
-                                 time.perf_counter() - w0, f, t,
-                                 rendered=False)
-                reused += 1
-            else:
-                frame = renderer.frame(t, ctx.elements)
-                b = frame.tobytes()
-                r1 = time.perf_counter()
-                proc.stdin.write(b)
-                clock.note_frame(k1 - k0, r1 - k1,
-                                 time.perf_counter() - r1, f, t)
-                last_key, last_bytes = key, b
-                rendered += 1
-            if f % 1200 == 0:
-                clock.progress(f, n_frames, t, rendered, reused)
-    with clock.phase("ffmpeg_drain"):
-        proc.stdin.close()
-        proc.wait()
-    print(f"done: {n_frames} frames ({rendered} rendered, {reused} reused) "
-          f"in {time.time() - t0:.0f}s, ffmpeg exit={proc.returncode}",
-          flush=True)
-    clock.finish()
-    return proc.returncode
+        cmd = ["ffmpeg", "-y", "-v", "error",
+               "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s:v", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+               "-i", args.audio,
+               "-map", "0:v", "-map", "1:a",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               "-crf", "20", "-preset", "medium",
+               "-c:a", "aac", "-b:a", "192k",
+               "-shortest", "-movflags", "+faststart", args.out]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        t0 = time.time()
+        n_frames = int(math.ceil((t_end - args.start) * FPS))
+        last_key = None
+        last_bytes = None
+        rendered = reused = 0
+        clock.loop_start(n_frames)
+        with clock.phase("frame_loop"):
+            for f in range(n_frames):
+                t = args.start + f / FPS
+                k0 = time.perf_counter()
+                # (0.9.8) the background frame joins the memoization
+                # key: a static background (sample hold, black stage)
+                # still reuses frames; a moving one re-renders.
+                bg_img, bg_key = compositor.frame_at(t) \
+                    if compositor is not None else (None, None)
+                key = (bg_key, renderer.state_key(t, ctx.elements))
+                k1 = time.perf_counter()
+                if key == last_key and last_bytes is not None:
+                    w0 = time.perf_counter()
+                    proc.stdin.write(last_bytes)
+                    clock.note_frame(k1 - k0, 0.0,
+                                     time.perf_counter() - w0, f, t,
+                                     rendered=False)
+                    reused += 1
+                else:
+                    frame = renderer.frame(t, ctx.elements,
+                                           bg_image=bg_img)
+                    b = frame.tobytes()
+                    r1 = time.perf_counter()
+                    proc.stdin.write(b)
+                    clock.note_frame(k1 - k0, r1 - k1,
+                                     time.perf_counter() - r1, f, t)
+                    last_key, last_bytes = key, b
+                    rendered += 1
+                if f % 1200 == 0:
+                    clock.progress(f, n_frames, t, rendered, reused)
+        with clock.phase("ffmpeg_drain"):
+            proc.stdin.close()
+            proc.wait()
+        print(f"done: {n_frames} frames ({rendered} rendered, {reused} reused) "
+              f"in {time.time() - t0:.0f}s, ffmpeg exit={proc.returncode}",
+              flush=True)
+        clock.finish()
+        return proc.returncode
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            proc.terminate()
+        if compositor is not None:
+            compositor.close()
+        if bg_tmpdir is not None:
+            cleanup_tmpdir(bg_tmpdir)
 
 
 if __name__ == "__main__":

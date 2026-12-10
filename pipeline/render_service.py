@@ -52,6 +52,26 @@ COLORS = {"oz": (255, 255, 255, 255),
           "solo": (255, 255, 255, 255)}
 
 
+def configure_output(width, height, fps):
+    """(0.9.8) the same stage parameterization as render_plan.py:
+    the fallback driver has no plan to read an `output` from, so
+    the size comes from the CLI only. The layout constants scale
+    from the 1024 originals, so the default is exactly the old
+    stage."""
+    global W, H, FPS, BASE_FONT, MAX_WIDTH
+    for what, val, lo, hi in (("width", width, 64, 4096),
+                              ("height", height, 64, 4096),
+                              ("fps", fps, 1, 60)):
+        if not isinstance(val, int) or isinstance(val, bool) \
+                or not lo <= val <= hi:
+            raise ValueError(
+                f"output {what} must be a whole number from {lo} to "
+                f"{hi} — got {val!r}")
+    W, H, FPS = width, height, fps
+    BASE_FONT = max(24, int(150 * min(W, H) / 1024))
+    MAX_WIDTH = int(W * 920 / 1024)
+
+
 def voice_for_word(word, events):
     """Voice of the alignment line whose span contains the word start;
     nearest line by start when the word falls in a gap (e.g. an
@@ -119,11 +139,22 @@ def main():
     ap.add_argument("--font", default=FONT_DEFAULT)
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=None)
+    ap.add_argument("--width", type=int, default=1024,
+                    help="(0.9.8) output width px")
+    ap.add_argument("--height", type=int, default=1024,
+                    help="(0.9.8) output height px")
+    ap.add_argument("--fps", type=int, default=24,
+                    help="(0.9.8) output frame rate")
     args = ap.parse_args()
 
     if not os.path.exists(args.font):
         print(f"font not found: {args.font} — refusing to render with "
               f"a substitute font", file=sys.stderr)
+        return 2
+    try:
+        configure_output(args.width, args.height, args.fps)
+    except ValueError as exc:
+        print(f"render_service: {exc}", file=sys.stderr)
         return 2
     # render timing (0.8.7): per-phase breakdown, written to
     # render-timing.json next to --out and merged into the job

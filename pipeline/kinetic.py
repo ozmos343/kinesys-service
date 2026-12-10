@@ -313,7 +313,9 @@ class Element:
 
 # ---------------------------------------------------------------- renderer
 class Renderer:
-    """Renders frames of size W x H at fps on a solid background color."""
+    """Renders frames of size W x H at fps on a solid background color,
+    or over a background image (0.9.8: a section background layer —
+    footage or animation — composited underneath the type)."""
 
     def __init__(self, width=1024, height=1024, fps=24, bg=(0, 0, 0)):
         self.width = width
@@ -321,8 +323,16 @@ class Renderer:
         self.fps = fps
         self.bg = bg
 
-    def frame(self, t, elements):
-        canvas = Image.new("RGB", (self.width, self.height), self.bg)
+    def frame(self, t, elements, bg_image=None):
+        # (0.9.8) bg_image is a full-frame RGB image (the background
+        # layer's frame for t); the type composites over it. without
+        # one the stage is the solid background color, as before.
+        if bg_image is not None:
+            canvas = bg_image.convert("RGB")
+            if canvas.size != (self.width, self.height):
+                canvas = canvas.resize((self.width, self.height))
+        else:
+            canvas = Image.new("RGB", (self.width, self.height), self.bg)
         for el in elements:
             st = el.state_at(t)
             if st is None:
