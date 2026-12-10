@@ -1,0 +1,41 @@
+# background layers (0.9.8): footage under the type.
+#
+# a section may carry one `background` line. the three footage modes:
+#   footage — the whole source video, synced to the section, looping
+#   sample  — seeded random frames (or groups of frames), each held
+#             `hold` seconds, with a glitchy transmission-style
+#             transition at every change. the seed makes it
+#             reproducible: same seed, same frames.
+#   clip    — one time-range of the source, looping.
+# `dim` darkens the background so the type stays legible (0..1).
+# a fourth kind, `animation`, names a generative source instead of a
+# file — `background animation "plasma"` — resolved by the renderer's
+# animation registry (no sources ship yet).
+#
+# the footage is a job asset, named by its bare filename: upload it
+# with the job (POST /jobs `assets`, or POST /jobs/{id}/assets) and
+# the playbook names it here — no paths in the playbook.
+#
+# `output` sets the rendered video's size and frame rate. the framing
+# follows the source: a 16:9 source wants a 16:9 output, so the
+# background fills the frame with no bars. without it the renderer
+# keeps its 1024x1024 @ 24fps default.
+
+playbook "background demo" for song demo_song {
+  output 1280 x 720, 24 fps
+
+  section part-1, lines 1..4 {
+    background footage "dracula-flow-3.mp4", dim 0.3
+    use "line fade"
+  }
+
+  section verse-2, lines 5..8 {
+    background sample "dracula-flow-3.mp4", seed 7, hold 0.5s, group 3
+    rgb-split
+  }
+
+  section refrain, lines 9..12 {
+    background clip "dracula-flow-3.mp4", from 1:12.5 to 1:18
+    use "line fade"
+  }
+}

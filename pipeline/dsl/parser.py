@@ -222,8 +222,12 @@ class Parser:
         # errors instead of being silently dropped, as in v0.1.
         # (0.9.5) a playbook may declare a voices block (voice to
         # color), which its sections name with `, voice <name>`.
+        # (0.9.8) a playbook may declare its output size with
+        # `output 1280 x 720 [, 24 fps]`; a section may declare a
+        # `background ...` layer (footage under the type).
         body = self._parse_body(allow_section=True, allow_use=True,
-                                allow_meta=False, allow_voices=True)
+                                allow_meta=False, allow_voices=True,
+                                allow_output=True)
         self._expect("}")
         # (0.9.5) every section voice must be declared in the voices
         # block -- an undeclared voice is a compile error, located
@@ -239,14 +243,15 @@ class Parser:
             name=name, song=song, groups=body.groups,
             sections=body.sections, uses=body.uses,
             moves=body.moves, directives=body.directives, links=body.links,
-            voices=body.voices,
+            voices=body.voices, output=body.output,
         )
 
     # -- bodies -------------------------------------------------------
 
     def _parse_body(self, allow_section, allow_use, allow_meta=True,
                     allow_group=True, allow_phrase=False,
-                    allow_voices=False):
+                    allow_voices=False, allow_background=False,
+                    allow_output=False):
         body = ast.Body()
         while True:
             self._skip_newlines()
@@ -281,6 +286,29 @@ class Parser:
                 if body.voices:
                     self.error("voices is already set", tok)
                 body.voices = self._parse_voices()
+            elif word == "background":
+                # (0.9.8) section-level background layer: footage
+                # (or a generative animation) under the type.
+                if not allow_background:
+                    self.error(
+                        "background belongs in a section, not here",
+                        tok,
+                    )
+                if body.background is not None:
+                    self.error("background is already set", tok)
+                body.background = self._parse_background()
+            elif word == "output":
+                # (0.9.8) playbook-level output size:
+                # `output 1280 x 720 [, 24 fps]`.
+                if not allow_output:
+                    self.error(
+                        "output belongs at the top of a playbook, "
+                        "not here",
+                        tok,
+                    )
+                if body.output is not None:
+                    self.error("output is already set", tok)
+                body.output = self._parse_output()
             elif word == "group":
                 if not allow_group:
                     self.error(
@@ -346,7 +374,8 @@ class Parser:
                     f"unexpected {tok.describe()} -- expected a prim "
                     f"({', '.join(sorted(ATTRIBUTES))}), 'prim \"name\" = ...', "
                     f"'create', 'build', 'on', 'when', 'group', 'layout', "
-                    f"'phrase per line', 'target', 'palette' or 'voices' (or a system treatment: "
+                    f"'phrase per line', 'target', 'palette', 'voices', "
+                    f"'background' or 'output' (or a system treatment: "
                     f"{', '.join(sorted(system_names()))})",
                     tok,
                 )
@@ -460,6 +489,211 @@ class Parser:
         tok = self.peek()
         name = self._expect_ident()
         return name, tok.line, tok.col
+
+    def _check_asset_name(self, name, tok):
+        # (0.9.8) a job asset is named by its bare filename: no
+        # directories, no parent references, no absolute paths. the
+        # playbook never carries a path — the renderer resolves the
+        # name against the job's assets directory, so a playbook
+        # written on one machine renders on the box unchanged.
+        if not name or name in (".", "..") or "/" in name \
+                or "\\" in name or name.startswith("."):
+            self.error(
+                f"an asset is named by its bare filename, not a path "
+                f"-- got {name!r}",
+                tok,
+            )
+
+    def _parse_dim(self, tok):
+        # (0.9.8) `dim <fraction>`: how much to darken the
+        # background so the type stays legible. a bare rational
+        # (0.35, 1/3) or a percentage (35%) — 0 means no dimming,
+        # 1 means black. outside 0..1 is an error, not a clamp.
+        if tok.unit is not None and tok.unit != "%":
+            self.error(
+                "a dim is a bare number (0.35, 1/3, 35%), not a "
+                f"duration -- got {tok.value}{tok.unit}",
+                tok,
+            )
+        if getattr(tok, "fraction", None) is not None:
+            frac = tok.fraction
+        elif tok.unit == "%":
+            frac = Fraction(str(tok.value)) / 100
+        else:
+            frac = Fraction(str(tok.value))
+        if frac < 0 or frac > 1:
+            shown = (f"{frac.numerator}/{frac.denominator}"
+                     if frac.denominator != 1 else str(frac.numerator))
+            self.error(
+                "a dim must be between 0 and 1 (0.35 darkens the "
+                f"background by about a third), not {shown}",
+                tok,
+            )
+        return float(frac)
+
+    def _parse_int_clause(self, word, minimum, what):
+        # an integer clause value: `seed 7`, `group 3`. must be a
+        # whole number at or above `minimum`.
+        tok = self._expect_number()
+        if tok.unit is not None:
+            self.error(f"a {word} is a bare integer, not "
+                       f"{tok.value}{tok.unit}", tok)
+        if tok.value != int(tok.value) or tok.value < minimum:
+            self.error(
+                f"a {word} must be a whole number at least {minimum} "
+                f"-- got {tok.value:g}",
+                tok,
+            )
+        return int(tok.value)
+
+    def _parse_background(self):
+        # (0.9.8) a section's background layer, one per section:
+        #   background footage "file.mp4" [, dim 0.3]
+        #   background sample "file.mp4", seed 7
+        #       [, hold 0.5s] [, group 3] [, dim 0.3]
+        #   background clip "file.mp4", from 1:12.5 to 1:18 [, dim 0.3]
+        #   background animation "plasma" [, dim 0.3]
+        # footage plays in full, synced to the section, looping when
+        # the section outlasts it. sample shows seeded random frames
+        # (or groups of frames), each held `hold` seconds, with a
+        # glitchy transmission-style transition at every change.
+        # clip plays one time-range of the source, looping. the
+        # asset is a job asset by bare filename (see
+        # _check_asset_name); an animation names a generative source
+        # the renderer resolves through its animation registry.
+        self._expect_kw("background")
+        kind_tok = self.peek()
+        kind = self._expect_ident().lower()
+        if kind not in ("footage", "sample", "clip", "animation"):
+            self.error(
+                f"unknown background kind {kind!r} -- expected "
+                "footage, sample, clip or animation",
+                kind_tok,
+            )
+        name_tok = self.peek()
+        name = self._expect_string()
+        bg = ast.Background(kind=kind, line=name_tok.line)
+        if kind == "animation":
+            bg.source = name
+        else:
+            self._check_asset_name(name, name_tok)
+            bg.asset = name
+        while self._accept(","):
+            ctok = self.peek()
+            word = self._kw(ctok)
+            if word == "seed":
+                if kind != "sample":
+                    self.error(
+                        f"seed belongs on a sample background, not "
+                        f"{kind}",
+                        ctok,
+                    )
+                self.next()
+                bg.seed = self._parse_int_clause("seed", 0, "seed")
+            elif word == "hold":
+                if kind != "sample":
+                    self.error(
+                        f"hold belongs on a sample background, not "
+                        f"{kind}",
+                        ctok,
+                    )
+                self.next()
+                bg.hold = self._parse_duration_number()
+            elif word == "group":
+                if kind != "sample":
+                    self.error(
+                        f"group belongs on a sample background, not "
+                        f"{kind}",
+                        ctok,
+                    )
+                self.next()
+                bg.group = self._parse_int_clause("group", 1, "group")
+            elif word == "from":
+                if kind != "clip":
+                    self.error(
+                        f"from ... to ... belongs on a clip "
+                        f"background, not {kind}",
+                        ctok,
+                    )
+                self.next()
+                bg.start = self._parse_time()
+                self._expect_kw("to")
+                bg.end = self._parse_time()
+            elif word == "dim":
+                self.next()
+                bg.dim = self._parse_dim(self._expect_number())
+            else:
+                self.error(
+                    f"unknown background clause {ctok.describe()} -- "
+                    "expected seed, hold, group, from ... to ... or "
+                    "dim",
+                    ctok,
+                )
+        if kind == "sample" and bg.seed is None:
+            self.error(
+                "a sample background needs a seed -- the same seed "
+                "renders the same frames, so a render without one "
+                "would not be reproducible",
+                kind_tok,
+            )
+        if kind == "clip" and bg.start is None:
+            self.error(
+                "a clip background needs a time range -- "
+                "'from 1:12.5 to 1:18'",
+                kind_tok,
+            )
+        if kind == "clip" and bg.end <= bg.start:
+            self.error(
+                f"a clip background's end ({bg.end}s) comes before "
+                f"its start ({bg.start}s)",
+                kind_tok,
+            )
+        if bg.hold is not None and bg.hold <= 0:
+            self.error("a sample hold must be over 0s", kind_tok)
+        return bg
+
+    def _parse_output(self):
+        # (0.9.8) `output 1280 x 720 [, 24 fps]` — the rendered
+        # video's size (and frame rate), at the top of a playbook.
+        # without it the renderer keeps its 1024x1024 @ 24fps
+        # default. the framing follows the source: a 16:9 source
+        # wants a 16:9 output, so the background fills the frame
+        # with no bars. sizes are whole pixels, 64..4096; fps is
+        # 1..60.
+        self._expect_kw("output")
+        w_tok = self._expect_number()
+        width = self._check_output_dim(w_tok, "width")
+        x_tok = self.peek()
+        if not (x_tok.type == "IDENT" and x_tok.value.lower() == "x"):
+            self.error(
+                f"expected 'x' between the output width and height "
+                f"but found {x_tok.describe()}",
+                x_tok,
+            )
+        self.next()
+        h_tok = self._expect_number()
+        height = self._check_output_dim(h_tok, "height")
+        fps = 24
+        if self._accept(","):
+            f_tok = self._expect_number()
+            fps = self._check_output_dim(f_tok, "fps", lo=1, hi=60)
+            self._expect_kw("fps")
+        return {"width": width, "height": height, "fps": fps}
+
+    def _check_output_dim(self, tok, what, lo=64, hi=4096):
+        if tok.unit is not None:
+            self.error(
+                f"the output {what} is a bare number of pixels, not "
+                f"{tok.value}{tok.unit}",
+                tok,
+            )
+        if tok.value != int(tok.value) or not lo <= tok.value <= hi:
+            self.error(
+                f"the output {what} must be a whole number from {lo} "
+                f"to {hi} -- got {tok.value:g}",
+                tok,
+            )
+        return int(tok.value)
 
     # -- targets and ranges ------------------------------------------
 
@@ -1463,7 +1697,7 @@ class Parser:
         self._expect("{")
         body = self._parse_body(allow_section=False, allow_use=True,
                                 allow_meta=False, allow_group=False,
-                                allow_phrase=True)
+                                allow_phrase=True, allow_background=True)
         self._expect("}")
         if body.phrase_per_line and rng is None:
             self.error(
@@ -1476,6 +1710,7 @@ class Parser:
             moves=body.moves, directives=body.directives, links=body.links,
             phrase_per_line=body.phrase_per_line,
             voice=voice, voice_line=voice_line, voice_col=voice_col,
+            background=body.background,
         )
 
     def _parse_group(self):

@@ -1313,5 +1313,280 @@ class TestVoices(unittest.TestCase):
         self.assertIn("voices is already set", str(ctx.exception))
 
 
+class TestBackground(unittest.TestCase):
+    # (0.9.8) `background ...` in a section body: footage (or a
+    # generative animation) playing underneath the type, and
+    # `output W x H [, F fps]` at the top of a playbook.
+
+    def _playbook(self, body):
+        return compile_source(
+            'playbook "p" for song demo_song {\n' + body + "\n}\n",
+            filename="p.play",
+        )
+
+    def _section(self, body):
+        return self._playbook(
+            '  section s, lines 1..4 {\n' + body + "\n  }\n"
+        )["sections"][0]
+
+    def test_footage_background(self):
+        section = self._section(
+            '    background footage "dracula-flow-3.mp4"\n'
+            '    use "line fade"\n'
+        )
+        self.assertEqual(section["background"],
+                         {"kind": "footage",
+                          "asset": "dracula-flow-3.mp4"})
+
+    def test_footage_background_with_dim(self):
+        section = self._section(
+            '    background footage "dracula-flow-3.mp4", dim 0.3\n'
+            '    use "line fade"\n'
+        )
+        self.assertEqual(section["background"]["dim"], 0.3)
+
+    def test_sample_background(self):
+        section = self._section(
+            '    background sample "dracula-flow-3.mp4", seed 7, '
+            'hold 0.5s, group 3\n'
+            '    rgb-split\n'
+        )
+        self.assertEqual(section["background"],
+                         {"kind": "sample",
+                          "asset": "dracula-flow-3.mp4",
+                          "seed": 7, "hold": 0.5, "group": 3})
+
+    def test_sample_defaults_are_omitted(self):
+        # only what the playbook wrote is in the JSON; the renderer
+        # fills hold/group from its defaults (0.5s / 1 frame).
+        section = self._section(
+            '    background sample "dracula-flow-3.mp4", seed 7\n'
+            '    rgb-split\n'
+        )
+        self.assertEqual(section["background"],
+                         {"kind": "sample",
+                          "asset": "dracula-flow-3.mp4", "seed": 7})
+
+    def test_clip_background_mm_ss(self):
+        section = self._section(
+            '    background clip "dracula-flow-3.mp4", '
+            'from 1:12.5 to 1:18\n'
+            '    use "line fade"\n'
+        )
+        self.assertEqual(section["background"],
+                         {"kind": "clip",
+                          "asset": "dracula-flow-3.mp4",
+                          "start": 72.5, "end": 78})
+
+    def test_clip_background_seconds(self):
+        section = self._section(
+            '    background clip "dracula-flow-3.mp4", '
+            'from 72.5s to 78s, dim 35%\n'
+            '    use "line fade"\n'
+        )
+        self.assertEqual(section["background"]["start"], 72.5)
+        self.assertEqual(section["background"]["end"], 78)
+        self.assertAlmostEqual(section["background"]["dim"], 0.35)
+
+    def test_animation_background(self):
+        section = self._section(
+            '    background animation "plasma", dim 0.2\n'
+            '    use "line fade"\n'
+        )
+        self.assertEqual(section["background"],
+                         {"kind": "animation", "source": "plasma",
+                          "dim": 0.2})
+
+    def test_section_without_background_has_no_key(self):
+        # additive: existing playbooks compile byte-identical.
+        section = self._section('    use "line fade"\n')
+        self.assertNotIn("background", section)
+
+    def test_sample_without_seed_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background sample "dracula-flow-3.mp4"\n'
+                '    rgb-split\n'
+            )
+        self.assertIn("needs a seed", str(ctx.exception))
+
+    def test_clip_without_range_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background clip "dracula-flow-3.mp4"\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("needs a time range", str(ctx.exception))
+
+    def test_clip_end_before_start_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background clip "dracula-flow-3.mp4", '
+                'from 1:18 to 1:12.5\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("comes before", str(ctx.exception))
+
+    def test_dim_out_of_range_is_an_error(self):
+        for dim in ("1.5", "-0.1", "150%"):
+            with self.assertRaises(DSLError) as ctx:
+                self._section(
+                    f'    background footage "x.mp4", dim {dim}\n'
+                    '    use "line fade"\n'
+                )
+            self.assertIn("between 0 and 1", str(ctx.exception))
+
+    def test_seed_must_be_a_whole_non_negative_number(self):
+        for seed in ("-1", "1.5"):
+            with self.assertRaises(DSLError) as ctx:
+                self._section(
+                    f'    background sample "x.mp4", seed {seed}\n'
+                    '    rgb-split\n'
+                )
+            self.assertIn("seed", str(ctx.exception))
+
+    def test_group_must_be_at_least_one(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background sample "x.mp4", seed 7, group 0\n'
+                '    rgb-split\n'
+            )
+        self.assertIn("group", str(ctx.exception))
+
+    def test_seed_on_footage_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background footage "x.mp4", seed 7\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("belongs on a sample", str(ctx.exception))
+
+    def test_from_on_footage_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background footage "x.mp4", from 0s to 5s\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("belongs on a clip", str(ctx.exception))
+
+    def test_asset_name_must_be_a_bare_filename(self):
+        for name in ("dir/x.mp4", "../x.mp4", "/abs/x.mp4",
+                     ".hidden.mp4"):
+            with self.assertRaises(DSLError) as ctx:
+                self._section(
+                    f'    background footage "{name}"\n'
+                    '    use "line fade"\n'
+                )
+            self.assertIn("bare filename", str(ctx.exception))
+
+    def test_two_backgrounds_in_one_section_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background footage "a.mp4"\n'
+                '    background footage "b.mp4"\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("already set", str(ctx.exception))
+
+    def test_background_in_strategy_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'strategy "t" {\n'
+                '  layout: line\n'
+                '  target: word\n'
+                '  background footage "x.mp4"\n'
+                '  opacity: 0 -> 1, stretch\n'
+                '}\n',
+                filename="t.strat",
+            )
+        self.assertIn("belongs in a section", str(ctx.exception))
+
+    def test_background_at_playbook_top_level_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook('  background footage "x.mp4"\n')
+        self.assertIn("belongs in a section", str(ctx.exception))
+
+    def test_unknown_background_kind_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._section(
+                '    background hologram "x.mp4"\n'
+                '    use "line fade"\n'
+            )
+        self.assertIn("unknown background kind", str(ctx.exception))
+
+    def test_output_size_and_fps(self):
+        plan = self._playbook(
+            '  output 1280 x 720, 24 fps\n'
+            '  section s, lines 1..4 {\n'
+            '    use "line fade"\n'
+            '  }\n'
+        )
+        self.assertEqual(plan["output"],
+                         {"width": 1280, "height": 720, "fps": 24})
+
+    def test_output_fps_defaults_to_24(self):
+        plan = self._playbook(
+            '  output 1920 x 1080\n'
+            '  section s, lines 1..4 {\n'
+            '    use "line fade"\n'
+            '  }\n'
+        )
+        self.assertEqual(plan["output"],
+                         {"width": 1920, "height": 1080, "fps": 24})
+
+    def test_playbook_without_output_has_no_key(self):
+        plan = self._playbook(
+            '  section s, lines 1..4 {\n'
+            '    use "line fade"\n'
+            '  }\n'
+        )
+        self.assertNotIn("output", plan)
+
+    def test_output_must_be_sane_pixels(self):
+        for output in ("output 0 x 720", "output 5000 x 720",
+                       "output 1280.5 x 720", "output 1280 x 720, 0 fps",
+                       "output 1280 x 720, 120 fps"):
+            with self.assertRaises(DSLError) as ctx:
+                self._playbook(
+                    f'  {output}\n'
+                    '  section s, lines 1..4 {\n'
+                    '    use "line fade"\n'
+                    '  }\n'
+                )
+            self.assertIn("output", str(ctx.exception))
+
+    def test_output_in_strategy_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            compile_source(
+                'strategy "t" {\n'
+                '  layout: line\n'
+                '  target: word\n'
+                '  output 1280 x 720\n'
+                '  opacity: 0 -> 1, stretch\n'
+                '}\n',
+                filename="t.strat",
+            )
+        self.assertIn("belongs at the top of a playbook",
+                      str(ctx.exception))
+
+    def test_output_twice_is_an_error(self):
+        with self.assertRaises(DSLError) as ctx:
+            self._playbook(
+                '  output 1280 x 720\n'
+                '  output 1920 x 1080\n'
+            )
+        self.assertIn("already set", str(ctx.exception))
+
+    def test_background_example_compiles(self):
+        plan = compile_source(_load("background.play"),
+                              filename="background.play")
+        self.assertEqual(plan["kind"], "playbook")
+        self.assertEqual(plan["output"],
+                         {"width": 1280, "height": 720, "fps": 24})
+        kinds = [s["background"]["kind"]
+                 for s in plan["sections"]]
+        self.assertEqual(kinds, ["footage", "sample", "clip"])
+
+
 if __name__ == "__main__":
     unittest.main()

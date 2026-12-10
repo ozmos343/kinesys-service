@@ -41,6 +41,34 @@ class PrimValue:
 
 
 @dataclass
+class Background:
+    # (0.9.8) a section's background layer: footage (or a generative
+    # animation) playing underneath the type. kind is one of
+    # footage | sample | clip | animation.
+    #   footage: the asset plays in full, synced to the section,
+    #     looping when the section outlasts it.
+    #   sample: seeded random frames (or groups of `group` frames)
+    #     from the asset, each held `hold` seconds, with a glitchy
+    #     transmission-style transition at every change. `seed` is
+    #     required: the same seed renders the same frames.
+    #   clip: the asset's [start, end) range plays, looping when
+    #     the section outlasts it.
+    #   animation: a generative source named by `source` — no asset.
+    #     the renderer resolves it through its animation registry.
+    # `dim` (0..1) darkens the background so the type stays legible.
+    kind: str
+    asset: str | None = None      # footage | sample | clip: job asset name
+    source: str | None = None     # animation: the animation source name
+    seed: int | None = None       # sample: deterministic seed (required)
+    hold: float | None = None     # sample: seconds each sample holds
+    group: int | None = None      # sample: frames per sample
+    start: float | None = None    # clip: seconds into the source video
+    end: float | None = None      # clip: seconds into the source video
+    dim: float | None = None      # all kinds: 0..1 darken factor
+    line: int = 0
+
+
+@dataclass
 class Prim:
     attribute: str
     target: Target | None = None
@@ -146,6 +174,15 @@ class Body:
     # the section is its own phrase, so line elements exit at their
     # own line's end instead of the phrase end. Section only.
     phrase_per_line: bool = False
+    # (0.9.8) `background ...` in a section body: footage (or a
+    # generative animation) under the type for that section.
+    # Section only; at most one per section.
+    background: "Background | None" = None
+    # (0.9.8) `output 1280 x 720 [, 24 fps]` at the top of a
+    # playbook: the rendered video's size (and frame rate). The
+    # renderer parameterizes its stage from this; without it the
+    # 1024x1024 @ 24fps default stands. Playbook only; at most once.
+    output: dict | None = None
 
 
 @dataclass
@@ -169,6 +206,10 @@ class Section:
     voice: str | None = None
     voice_line: int = 0
     voice_col: int = 0
+    # (0.9.8) `background ...` in the section body: footage (or a
+    # generative animation) under the type for this section. None
+    # means a black stage, as before.
+    background: "Background | None" = None
 
 
 @dataclass
@@ -199,3 +240,7 @@ class Playbook:
     # (0.9.5) voice to color binding, from the `voices { }` block.
     # {name: "#rrggbb"}; empty when the playbook declares none.
     voices: dict = field(default_factory=dict)
+    # (0.9.8) output size / frame rate, from `output W x H [, F fps]`
+    # at the top of the playbook. {"width", "height", "fps"}; None
+    # keeps the renderer's 1024x1024 @ 24fps default.
+    output: dict | None = None

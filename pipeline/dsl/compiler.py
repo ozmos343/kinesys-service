@@ -311,6 +311,31 @@ def _build_json(build):
     return out
 
 
+def _background_json(bg):
+    # (0.9.8) a section's background layer. only the fields the
+    # playbook wrote are present, so existing plans are
+    # byte-identical: hold/group/dim fall back to the renderer's
+    # defaults (0.5s / 1 frame / no dimming) when absent.
+    out = {"kind": bg.kind}
+    if bg.asset is not None:
+        out["asset"] = bg.asset
+    if bg.source is not None:
+        out["source"] = bg.source
+    if bg.seed is not None:
+        out["seed"] = bg.seed
+    if bg.hold is not None:
+        out["hold"] = _num(bg.hold)
+    if bg.group is not None:
+        out["group"] = bg.group
+    if bg.start is not None:
+        out["start"] = _num(bg.start)
+    if bg.end is not None:
+        out["end"] = _num(bg.end)
+    if bg.dim is not None:
+        out["dim"] = _num(bg.dim)
+    return out
+
+
 def _directive_json(directive):
     if isinstance(directive, ast.Create):
         return _create_json(directive)
@@ -426,6 +451,10 @@ def _section_json(section):
     # when set, so existing plans are byte-identical.
     if section.voice is not None:
         out["voice"] = section.voice
+    # (0.9.8) `background ...` in the section body: only present
+    # when set, so existing plans are byte-identical.
+    if section.background is not None:
+        out["background"] = _background_json(section.background)
     out.update(_body_json(section.moves, section.directives, section.links))
     return out
 
@@ -451,6 +480,10 @@ def _compile_playbook(node):
         "uses": [_use_json(u) for u in node.uses],
         "sections": [_section_json(s) for s in node.sections],
     }
+    # (0.9.8) `output W x H [, F fps]` at the top of the playbook:
+    # only present when set, so existing plans are byte-identical.
+    if node.output:
+        out["output"] = dict(node.output)
     # (0.9.5) the voice to color binding, only when the playbook
     # declares one, so existing plans are byte-identical.
     if node.voices:
