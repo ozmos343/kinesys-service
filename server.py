@@ -292,6 +292,11 @@ def _startup():
 
 @app.get("/health")
 def health():
+    """GET /health — liveness, service version, and queue depth.
+
+    The queue depth is the one operational signal worth exposing:
+    jobs run one at a time, so it says how long a new job waits.
+    """
     return {"ok": True, "service": "kinesys", "version": "0.9.8",
             "queue": worker._job_queue.qsize()}
 
@@ -437,6 +442,10 @@ def get_cache_unaligned():
 
 
 class AlignedBody(BaseModel):
+    """POST /cache/aligned body: finished WhisperX aligned timings
+    from the VM subscriber, plus provenance (source/model/runtime).
+    The guard/merge/storage happen server-side in the handler.
+    """
     aligned: dict
     aligned_from: Optional[str] = None
     align_model: Optional[str] = None
@@ -472,12 +481,23 @@ def post_cache_aligned(audio_sha256: str, prompt_sha256: str,
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    """GET / — the upload page, at the root on purpose (0.9.0).
+
+    The root IS the upload page: no redirect to a /playground path
+    and no api-host:port link to send anyone — the bare service URL
+    is the thing you hand out. Uploading prepares the job
+    (transcribe -> align -> stage); nothing renders until the
+    playground's render button calls POST /jobs/{id}/render.
+    """
     with open(os.path.join(STATIC_DIR, "index.html")) as f:
         return f.read()
 
 
 @app.get("/jobs")
 def list_jobs():
+    """GET /jobs — every job's id/title/status/stage/created_at,
+    read from each job's status.json. No auth in this slice.
+    """
     out = []
     if os.path.isdir(JOBS_DIR):
         for job_id in sorted(os.listdir(JOBS_DIR)):
@@ -498,6 +518,18 @@ async def create_job(
         strat: UploadFile = File(None),
         assets: Optional[list[UploadFile]] = File(None),
         title: str = Form(None)):
+    """POST /jobs — create and queue a prepare job. 202 {job_id}.
+
+    Multipart: audio (required, <=100MB), lyrics (optional but
+    strongly recommended — without a sheet the lyric lines are built
+    from whisper's own transcription and marked auto_transcribed,
+    which is unreliable; the upload page warns up front), play/strat
+    (optional DSL, validated here so a bad file 400s before any job
+    exists), assets (0.9.8 background footage, by bare filename),
+    title. The audio is SHA256'd while streaming to disk for the
+    transcription cache. Prepare only: the job rests in
+    ready_to_render; rendering is manual via POST /jobs/{id}/render.
+    """
     audio_ext = os.path.splitext(audio.filename or "")[1].lower()
     if audio_ext not in AUDIO_EXTS:
         raise HTTPException(
@@ -886,6 +918,9 @@ def _timeline(job_id, status):
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str):
+    """GET /jobs/{id} — the job's status.json plus its timeline
+    (stage checklist for the upload page). 404 for an unknown job.
+    """
     st = _job_or_404(job_id)
     out = dict(st)
     out["timeline"] = _timeline(job_id, st)
@@ -893,11 +928,16 @@ def get_job(job_id: str):
 
 
 class RenderStrategy(BaseModel):
+    """One playground strategy in a render request: name + DSL source."""
     name: str
     dsl: str
 
 
 class RenderBody(BaseModel):
+    """POST /jobs/{id}/render body. All optional: no playbook means
+    the staged plan renders; width/height/fps override the playbook
+    `output` for this render only (0.9.8).
+    """
     playbook_dsl: Optional[str] = None
     strategies: Optional[list[RenderStrategy]] = None
     # (0.9.8) output size for this render only: wins over the
@@ -1083,6 +1123,9 @@ def _job_file(job_id, filename):
 
 @app.get("/jobs/{job_id}/video")
 def get_video(job_id: str):
+    """GET /jobs/{id}/video — the finished mp4 as a download.
+    409 until the job is done (rendering is manual; see render_job).
+    """
     st = _job_or_404(job_id)
     if st.get("status") != "done":
         raise HTTPException(409, f"job {job_id} is {st.get('status')}, "
@@ -1094,18 +1137,21 @@ def get_video(job_id: str):
 
 @app.get("/jobs/{job_id}/timings")
 def get_timings(job_id: str):
+    """GET /jobs/{id}/timings — word timings JSON (words.json)."""
     return FileResponse(_job_file(job_id, "words.json"),
                         media_type="application/json")
 
 
 @app.get("/jobs/{job_id}/alignment")
 def get_alignment(job_id: str):
+    """GET /jobs/{id}/alignment — line alignment JSON."""
     return FileResponse(_job_file(job_id, "alignment.json"),
                         media_type="application/json")
 
 
 @app.get("/jobs/{job_id}/plan")
 def get_plan(job_id: str):
+    """GET /jobs/{id}/plan — staging plan JSON (compiled DSL or default)."""
     return FileResponse(_job_file(job_id, "plan.json"),
                         media_type="application/json")
 
@@ -1247,6 +1293,10 @@ async def stream_job_log(request: Request, job_id: str,
 
 
 class ValidateBody(BaseModel):
+    """POST /dsl/validate body. seed/user_id/guild_id are accepted
+    for gigglebitch-shape compatibility and ignored: compiling a
+    kinesys plan is deterministic and unauthenticated.
+    """
     dsl: str
     seed: Optional[int] = None
     user_id: Optional[str] = None
@@ -1375,6 +1425,10 @@ def get_strategies():
 # gigglebitch preset builder).
 
 class BuilderSongLine(BaseModel):
+    """One lyric line as the builder sees it: number, text, timing,
+    and pace fields (words-per-second is what the model reasons
+    about; absolute times are not elementary — see builder.py).
+    """
     n: int
     text: str = ""
     start: float = 0
@@ -1385,6 +1439,9 @@ class BuilderSongLine(BaseModel):
 
 
 class BuilderSong(BaseModel):
+    """Song context for a builder turn when no job_id is given:
+    title plus lines, optional section names.
+    """
     id: Optional[str] = None
     title: str = "untitled"
     lines: list[BuilderSongLine]
@@ -1392,6 +1449,7 @@ class BuilderSong(BaseModel):
 
 
 class BuilderMessage(BaseModel):
+    """One builder chat message (role user/assistant + content)."""
     role: str
     content: str
 
@@ -1408,6 +1466,10 @@ class BuilderPlaybookSection(BaseModel):
 
 
 class BuilderChatBody(BaseModel):
+    """POST /builder/chat body: job_id or song for context, the full
+    message history (the endpoint is stateless), and optionally the
+    user's current playbook sections as initial context.
+    """
     job_id: Optional[str] = None
     song: Optional[BuilderSong] = None
     messages: list[BuilderMessage]

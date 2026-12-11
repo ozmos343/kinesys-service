@@ -10,6 +10,11 @@ from dataclasses import dataclass, field
 
 @dataclass
 class Target:
+    """What a prim acts on: a word/line/chars/group/section/range unit.
+
+    Field meanings are commented per-field below; exactly the fields
+    for the given kind are set.
+    """
     kind: str                     # word | line | chars | words | group |
                                   # spawned | phrase | block | element |
                                   # section | range
@@ -22,6 +27,7 @@ class Target:
 
 @dataclass
 class NumVal:
+    """A numeric literal with its unit (px/deg/s/ms/%/ratio, or None)."""
     value: float
     unit: str | None = None       # px | deg | s | ms | % | ratio | None
 
@@ -31,6 +37,9 @@ class PrimValue:
     # exactly one shape is set:
     #   range  -> from_val / to_val (NumVal, color string, or {"x":..,"y":..})
     #   content -> replacement or swap
+    """A prim's value: exactly one shape is set — a from/to range
+    (NumVal, color, or {x, y}), or a content replacement/swap.
+    """
     from_val: object = None
     to_val: object = None
     unit: str | None = None
@@ -56,6 +65,12 @@ class Background:
     #   animation: a generative source named by `source` — no asset.
     #     the renderer resolves it through its animation registry.
     # `dim` (0..1) darkens the background so the type stays legible.
+    """(0.9.8) A section's background layer spec.
+
+    kind is footage/sample/clip/animation; per-kind field rules are
+    commented below. `seed` is required for sample so the same seed
+    renders the same frames (deterministic renders).
+    """
     kind: str
     asset: str | None = None      # footage | sample | clip: job asset name
     source: str | None = None     # animation: the animation source name
@@ -70,6 +85,11 @@ class Background:
 
 @dataclass
 class Prim:
+    """One attribute animation: attribute + target + value + timing.
+
+    duration_mode 'stretch' fills the unit's window (optionally a
+    fraction of it); 'fixed' is an absolute seconds duration.
+    """
     attribute: str
     target: Target | None = None
     value: PrimValue | None = None
@@ -88,6 +108,9 @@ class Prim:
 
 @dataclass
 class Create:
+    """A spawned unit (text/svg/formula) anchored to a target, with
+    its own moves, emission window, and lifetime.
+    """
     name: str
     unit_kind: str = "text"       # text | svg | formula
     content: str | None = None
@@ -105,6 +128,9 @@ class Create:
 class Build:
     # v0.2: a build directive -- a group of units built into a geometric
     # structure. target is a lyric-range dict or a Target (group, ...).
+    """A build directive: units assembled into a geometric structure
+    (square/grid/arc/row/column) that persists per `persist`.
+    """
     target: object
     shape: str = "square"         # square | grid | arc | row | column
     persist: str = "section"      # section | song | phrase
@@ -129,6 +155,9 @@ class Link:
     # named strategy invocation (trigger_name). exactly one of
     # trigger_target / trigger_name is set; exactly one of event /
     # condition is set.
+    """A trigger -> action pair. Exactly one of trigger_target /
+    trigger_name is set, and exactly one of event / condition.
+    """
     trigger_target: Target | None = None
     trigger_name: str | None = None
     event: str | None = None              # lands | starts | ends
@@ -140,6 +169,12 @@ class Link:
 
 @dataclass
 class Use:
+    """An invocation of a named strategy, optionally on a target.
+
+    namespace None = unqualified (workspace-first at render time);
+    'system' or a handle when qualified. as_name names the invocation
+    so links can trigger on it.
+    """
     strategy: str
     version: int | None = None    # None = float to latest
     target: Target | None = None
@@ -151,12 +186,17 @@ class Use:
 
 @dataclass
 class GroupDecl:
+    """A named set of lyric ranges, targetable as a group."""
     name: str
     ranges: list = field(default_factory=list)   # lyric-range dicts
 
 
 @dataclass
 class Body:
+    """The shared body of a strategy/section/playbook: moves,
+    directives, links, groups, and (context permitting) sections,
+    uses, layout, palette, voices, phrase-per-line, background.
+    """
     moves: list = field(default_factory=list)        # Prim
     directives: list = field(default_factory=list)   # Create | Build
     links: list = field(default_factory=list)        # Link
@@ -187,6 +227,10 @@ class Body:
 
 @dataclass
 class Section:
+    """One playbook section: a lyric range (or a time-only window)
+    plus its uses/moves/directives/links, optional voice and
+    phrase-per-line. range None means time-only (v0.2).
+    """
     name: str
     range: dict | None               # {"lines": [a, b]} | {"line": n} | ...;
                                      # None for a time-only section (v0.2)
@@ -214,6 +258,10 @@ class Section:
 
 @dataclass
 class Strategy:
+    """A named, versioned, reusable bundle of moves/directives/links
+    with a layout and default target granularity. May layer on other
+    strategies via uses.
+    """
     name: str
     version: int = 1
     layout: tuple | None = None
@@ -229,6 +277,10 @@ class Strategy:
 
 @dataclass
 class Playbook:
+    """A whole-song plan: sections over lyric ranges, song-wide
+    uses/moves/directives/links, voice colors, and optional output
+    size. Compiles to the v2 staging plan the renderer consumes.
+    """
     name: str
     song: str
     groups: list = field(default_factory=list)

@@ -72,6 +72,10 @@ def _status_path(job_id):
 
 
 def read_status(job_id):
+    """A job's status.json as a dict, or None if the job does not
+    exist. The API reads status from disk, never from memory, so a
+    restart loses nothing but the queue.
+    """
     path = _status_path(job_id)
     if not os.path.exists(path):
         return None
@@ -382,6 +386,19 @@ def _transcribe(job_id, status, job, audio, lyrics, words, py):
 
 
 def run_job(job_id):
+    """Prepare one job: transcribe -> align -> stage, then rest.
+
+    Transcription is cache-first, then Groq, then local faster-whisper
+    (see _transcribe); timings only — lyric text comes from the sheet,
+    or, with no sheet, from whisper's own segments marked
+    auto_transcribed (the unreliable fallback). Alignment pairs the
+    sheet to the timings; staging compiles any uploaded .play/.strat
+    or records the default plan. The job then rests in
+    ready_to_render: rendering is manual (POST /jobs/{id}/render ->
+    run_render), so prepare never spends minutes rendering a playbook
+    nobody has approved yet. Any failure marks the job failed with
+    the error, rather than leaving it stuck in a stage.
+    """
     job_dir = _job_dir(job_id)
     status = read_status(job_id)
     if status is None:
@@ -631,14 +648,22 @@ def _worker_loop():
 
 
 def enqueue(job_id):
+    """Queue a prepare task (FIFO; one job runs at a time)."""
     _job_queue.put({"kind": "prepare", "job_id": job_id})
 
 
 def enqueue_render(job_id):
+    """Queue a render task. Renders and prepares share the one FIFO,
+    so a render waits behind a prepare and vice versa — the box
+    cannot do two jobs at once.
+    """
     _job_queue.put({"kind": "render", "job_id": job_id})
 
 
 def start_worker():
+    """Start the single worker thread, once. Called at server
+    startup after mark_interrupted_failed.
+    """
     global _worker_thread
     if _worker_thread is None:
         _worker_thread = threading.Thread(target=_worker_loop, daemon=True)

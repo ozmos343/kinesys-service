@@ -56,6 +56,10 @@ class RenderClock:
     """Phase timer + frame-loop stats for one render."""
 
     def __init__(self, out_path, renderer):
+        """out_path is the video path (the timing sidecar lands beside
+        it); renderer names the driver in the breakdown. Timing starts
+        at construction, so construct before the load phase.
+        """
         self.out_path = out_path
         self.renderer = renderer
         self.t_start = time.perf_counter()
@@ -73,6 +77,9 @@ class RenderClock:
     # ---- phases -------------------------------------------------
     @contextmanager
     def phase(self, name):
+        """Context manager timing one named phase. Sub-timings recorded
+        inside the phase are preserved, not clobbered.
+        """
         t0 = time.perf_counter()
         try:
             yield
@@ -85,6 +92,7 @@ class RenderClock:
 
     @contextmanager
     def sub(self, parent, name):
+        """Context manager timing a named sub-phase of a parent phase."""
         t0 = time.perf_counter()
         try:
             yield
@@ -95,6 +103,7 @@ class RenderClock:
 
     # ---- frame loop ---------------------------------------------
     def loop_start(self, n_frames):
+        """Mark the frame loop's start and total frame count (for ETA)."""
         self.n_frames = n_frames
         self._loop_t0 = time.perf_counter()
 
@@ -139,6 +148,12 @@ class RenderClock:
                 "max_s": round(vals[-1], 4)}
 
     def finish(self):
+        """Compute the breakdown dict, write render-timing.json beside
+        the output, print the human summary to the job log, and return
+        the dict. A sidecar write failure is swallowed — measurement
+        must never fail a finished render. See module docstring for the
+        phase/bucket definitions.
+        """
         total = time.perf_counter() - self.t_start
         loop_s = (time.perf_counter() - self._loop_t0
                   if self._loop_t0 is not None else 0.0)

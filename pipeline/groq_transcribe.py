@@ -76,6 +76,9 @@ class GroqError(Exception):
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
+        """Refuse redirects: the API key must never follow a redirect to
+        an unverified endpoint.
+        """
         raise GroqError("redirect refused, verify the endpoint")
 
 
@@ -87,10 +90,15 @@ def groq_api_key():
 
 
 def groq_model():
+    """Transcription model name (GROQ_MODEL env, else the default)."""
     return os.environ.get("GROQ_MODEL") or DEFAULT_MODEL
 
 
 def groq_max_audio_bytes():
+    """Upload size cap for the Groq path (GROQ_MAX_AUDIO_BYTES env);
+    a malformed env value falls back to the default rather than
+    failing transcription.
+    """
     try:
         return int(os.environ.get("GROQ_MAX_AUDIO_BYTES")
                    or DEFAULT_MAX_AUDIO_BYTES)

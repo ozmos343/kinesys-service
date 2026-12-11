@@ -37,6 +37,12 @@ ALIGN_MODEL = "torchaudio WAV2VEC2_ASR_BASE_960H"
 
 
 def main():
+    """CLI: re-align --words segments against --audio, write --out.
+
+    Returns 2 on missing audio / unreadable or segment-less words
+    file. Runs on the VM (the torch stack lives there); the box owns
+    the guard/merge/storage of the result — see module docstring.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--audio", required=True)
     ap.add_argument("--words", required=True)

@@ -94,6 +94,13 @@ def voice_for_word(word, events):
 
 
 def build_elements(words, events, duration, font):
+    """Stage every word as a center-stack fly-in/scale element.
+
+    Alternating-edge entry, fixed 0.3s IN capped at 60% of the word's
+    window, 0.12s fade/scale OUT at the next word (or word end +
+    linger for line-final words). This is the default driver when no
+    playbook plan stages a word — see module docstring.
+    """
     elements = []
     for i, wd in enumerate(words):
         voice = voice_for_word(wd, events)
@@ -131,6 +138,13 @@ def build_elements(words, events, duration, font):
 
 
 def main():
+    """CLI: render the default fly-in/scale video.
+
+    --words/--alignment/--audio/--out required; --start/--end clip the
+    render window; --width/--height/--fps set the stage (0.9.8).
+    Returns 2 for a missing font or bad output size (refusing to
+    render with a substitute font), else ffmpeg's exit code.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--words", required=True)
     ap.add_argument("--alignment", required=True)

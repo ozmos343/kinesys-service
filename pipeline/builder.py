@@ -293,6 +293,9 @@ def registry_prompt_text(prims, strategies) -> str:
 # ---------- harness ----------
 
 def harness_url() -> str:
+    """Base URL of the model harness (HARNESS_URL env, else the ssh
+    tunnel default on the box), without a trailing slash.
+    """
     return os.environ.get("HARNESS_URL", "http://127.0.0.1:18085").rstrip("/")
 
 
@@ -372,6 +375,12 @@ def harness_chat_message(model: str, messages: list[dict], url: str | None = Non
 
 def harness_chat(model: str, messages: list[dict], url: str | None = None,
                  tools: list[dict] | None = None) -> str:
+    """One harness chat completion, content text only.
+
+    Thin wrapper over harness_chat_message for callers that do not
+    need tool calls. The model is negotiated by the caller — never
+    hardcoded (see module docstring).
+    """
     content, _ = harness_chat_message(model, messages, url=url, tools=tools)
     return content
 
@@ -461,6 +470,11 @@ def _system_strategy_source(name: str) -> str | None:
 
 
 def tool_dsl_help(topic: str, prims, strategies) -> str:
+    """Builder tool: help text for one prim or strategy by name.
+
+    Returns an explanatory string (never raises) — the model reads the
+    result and self-corrects, so a miss names what to try instead.
+    """
     t = (topic or "").strip().lower()
     if not t:
         return "no topic given — give a prim name (e.g. tracking) or a strategy name (e.g. line fade)."
@@ -476,6 +490,12 @@ def tool_dsl_help(topic: str, prims, strategies) -> str:
 
 
 def tool_validate_dsl(dsl: str, validate) -> str:
+    """Builder tool: validate a draft against the real DSL compiler.
+
+    validate is the server's _validate_dsl, injected so builder and
+    endpoint share one code path. Returns 'valid: N section(s)' or the
+    joined compiler errors for the model to repair against.
+    """
     try:
         result = validate(dsl)
     except Exception as e:  # noqa: BLE001 — the model reads the error
@@ -486,6 +506,7 @@ def tool_validate_dsl(dsl: str, validate) -> str:
 
 
 def tool_list_strategies(strategies) -> str:
+    """Builder tool: the system strategy names, sorted, comma-joined."""
     names = sorted(strategies.keys())
     if not names:
         return "no system strategies found."
@@ -493,6 +514,9 @@ def tool_list_strategies(strategies) -> str:
 
 
 def tool_get_strategy(name: str) -> str:
+    """Builder tool: one system strategy's DSL source, as a worked
+    example for the model, or a miss message naming list_strategies.
+    """
     source = _system_strategy_source(name)
     if source is None:
         return (f"no system strategy named {(name or '').strip()!r} — "
@@ -513,6 +537,14 @@ APPLY_MODES = ("replace", "merge", "ask")
 
 def tool_set_apply_mode(mode: str, reason: str,
                         mode_state: dict | None) -> str:
+    """Builder tool: record the model's replace/merge/ask decision.
+
+    mode_state is the per-turn dict threaded through the tool loop;
+    last call wins. 'ask' means the model asks a clarifying question
+    instead of drafting. The tool call — not the prose — is how the
+    decision is recorded and executed. Returns guidance text for the
+    model's next step, or an error string for an unknown mode.
+    """
     m = (mode or "").strip().lower()
     if m not in APPLY_MODES:
         return (f"unknown apply mode {mode!r} — use \"replace\", "

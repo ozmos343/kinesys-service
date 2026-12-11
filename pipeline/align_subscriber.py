@@ -62,6 +62,7 @@ ALIGN_TIMEOUT = 1800  # 30 min; longest tracks align in ~3 min
 
 
 def log(msg):
+    """Print one timestamped, flushed log line (systemd journal)."""
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
           f"{msg}", flush=True)
 
@@ -132,6 +133,12 @@ def _http(method, path, body=None, timeout=HTTP_TIMEOUT, tries=4):
 
 
 def load_state():
+    """Last processed SSE event id from the state file, or 0.
+
+    A missing/corrupt state file means replay from the start: catch-up
+    plus the already-aligned check make replay idempotent, so losing
+    state costs work, never correctness.
+    """
     try:
         with open(STATE_PATH, encoding="utf-8") as f:
             st = json.load(f)
@@ -141,6 +148,9 @@ def load_state():
 
 
 def save_state(last_event_id):
+    """Persist the last processed event id atomically (tmp + replace),
+    so a crash mid-write cannot leave a truncated state file.
+    """
     os.makedirs(os.path.dirname(os.path.abspath(STATE_PATH)),
                 exist_ok=True)
     tmp = STATE_PATH + ".tmp"
@@ -315,6 +325,13 @@ def stream_events(last_event_id, deadline=None):
 
 
 def main():
+    """Subscriber entry point: catch up, then stream SSE forever.
+
+    Reconnects at least every 10 minutes even on a healthy stream so
+    each reconnect re-runs catch-up — nothing can stall behind a stream
+    that never drops. Failures back off and retry; this process is
+    meant to run unattended under systemd on the VM.
+    """
     log(f"align subscriber starting, base={BASE}")
     last_event_id = load_state()
     log(f"state: last_event_id={last_event_id}")

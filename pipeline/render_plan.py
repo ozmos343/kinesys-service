@@ -282,6 +282,9 @@ class RenderPlanError(Exception):
 
 # ---------------------------------------------------------------- display words
 def norm_tokens(text):
+    """Lowercase alphanumeric tokens, for lyric/whisper matching only
+    (same normalisation as align_upload.norm_tokens).
+    """
     text = text.lower()
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return [t for t in text.split() if t]
@@ -402,7 +405,17 @@ def build_display_words(whisper_words, events):
 
 # ---------------------------------------------------------------- context
 class Ctx:
+    """Mutable staging context for one render: display words, alignment
+    lines, and everything apply_* accumulates into it — elements, the
+    word->elements map, phrases, backgrounds, notes.
+
+    section_of starts as a stub returning None and is replaced with
+    the plan-aware map after plan load (phrases are rebuilt then).
+    """
     def __init__(self, words, lines, duration, font, colors):
+        """words are display words (lyric text, whisper times); lines are
+        alignment events; colors maps voice name to RGBA.
+        """
         self.words = words            # display words
         self.lines = lines            # alignment events
         self.duration = duration
@@ -437,18 +450,26 @@ class Ctx:
         self.backgrounds = []
 
     def note(self, msg):
+        """Record a staging note and print it to the job log."""
         self.notes.append(msg)
         print(f"  note: {msg}", flush=True)
 
     def section_of(self, line_no):
+        """Section name owning a line, or None. Stub until main installs
+        the plan-aware map; phrase splitting depends on it.
+        """
         return None  # replaced by plan-aware fn after plan load
 
     def next_start(self, i):
+        """Next word's start time, or the song duration for the last word."""
         if i + 1 < len(self.words):
             return self.words[i + 1]["start"]
         return self.duration
 
     def line_span(self, line_no):
+        """(start, end) sung span of a lyric line, from the alignment
+        event, falling back to its words' span; None if unknown.
+        """
         for ln in self.lines:
             if ln["line"] == line_no:
                 return ln["start"], ln["end"]
@@ -466,6 +487,12 @@ class Ctx:
         # a 0.12 fade-in at ~0.54. word_elements still maps every
         # word to the element (that mapping is per-word by design);
         # only the draw list dedupes.
+        """Register an element as covering word_idx (or None).
+
+        The draw list holds each element once — see the inline comment:
+        appending per word compounded opacity N-fold. The per-word map
+        still records every covering word.
+        """
         if element not in self.elements:
             self.elements.append(element)
         if word_idx is not None:
@@ -480,6 +507,11 @@ def build_phrases(lines, section_of, per_line=None):
     # long phrase and every line in it stays on screen until the last
     # line ends — nine lines at once in verse 3 of dj - stupid people
     # take 44, which is exactly the pile oz called overwhelming.
+    """Group alignment lines into phrases: a new phrase starts after
+    a gap over PHRASE_GAP, at a section change, or at a per_line line
+    (0.9.3 `phrase per line`). Phrase end is when line elements exit,
+    so this grouping is what keeps fast sections from piling up.
+    """
     phrases = []
     cur = [lines[0]]
     for prev, e in zip(lines, lines[1:]):
@@ -494,6 +526,7 @@ def build_phrases(lines, section_of, per_line=None):
 
 
 def phrase_of(ctx, word_idx):
+    """(phrase index, phrase lines) containing a word, or (None, None)."""
     line_no = ctx.words[word_idx]["line"]
     for pi, ph in enumerate(ctx.phrases):
         if any(ln["line"] == line_no for ln in ph):
@@ -502,6 +535,7 @@ def phrase_of(ctx, word_idx):
 
 
 def phrase_end(ctx, word_idx):
+    """End time of a word's phrase (its own end if in no phrase)."""
     _pi, ph = phrase_of(ctx, word_idx)
     if ph is None:
         return ctx.words[word_idx]["end"]
@@ -567,6 +601,9 @@ def _fit_line_rows(ctx, line_nos, max_font=BASE_FONT, max_w=MAX_WIDTH,
 
 
 def phrase_layout(ctx, phrase):
+    """Memoized (font size, rows) layout for a phrase — layout is
+    recomputed per prim otherwise, and it does not change mid-render.
+    """
     key = tuple(ln["line"] for ln in phrase)
     if key not in ctx._phrase_layouts:
         ctx._phrase_layouts[key] = _fit_line_rows(
@@ -602,6 +639,11 @@ class Resolver:
     """Resolves `use` entries to compiled strategy JSON."""
 
     def __init__(self, workspace_strat_path, strats=None):
+        """Strategy resolution sources, in precedence order: playground
+        strats (name -> compiled strategy, workspace-first), the single
+        uploaded workspace .strat, then the system library. See the
+        inline comment on why playground strategies win.
+        """
         self.workspace = None
         self.workspace_name = None
         if workspace_strat_path and os.path.exists(workspace_strat_path):
@@ -671,6 +713,7 @@ class Resolver:
         return strat
 
     def system_strategies(self):
+        """The built-in system strategy library, name -> compiled strategy."""
         return self.system_library.list_system_strategies()
 
 
@@ -758,6 +801,11 @@ def resolve_target_words(ctx, target, scope_words, scope_lines):
 
 
 def group_words(ctx, name):
+    """(word indices, line numbers) a declared plan group covers.
+
+    Raises RenderPlanError naming the declared groups for an unknown
+    name — a typo'd group must fail staging, not stage nothing.
+    """
     groups = ctx.plan_groups
     if name not in groups:
         raise RenderPlanError(
@@ -1956,6 +2004,12 @@ def _named_trigger_time(trig, els, t0, end):
 
 def apply_link(ctx, link, scope_words, scope_lines, scope_id,
                voice=None):
+    """Stage a link's action at its trigger time.
+
+    A create action spawns at the trigger; a prim action with no
+    explicit target applies to the trigger element(s) themselves.
+    Triggers/anchors build no elements of their own (0.9.6).
+    """
     t, trig_els = resolve_trigger_time(ctx, link, scope_words,
                                        scope_lines, scope_id)
     action = link["action"]
@@ -1994,6 +2048,11 @@ def apply_link(ctx, link, scope_words, scope_lines, scope_id,
 def apply_strategy(ctx, strat, scope_words, scope_lines, scope_id,
                    resolver, scope_end=None, depth=0,
                    invocation_name=None, voice=None):
+    """Apply a compiled strategy to a word/line scope: nested uses
+    first (depth-capped against use cycles), then moves, directives,
+    and links, under the strategy's layout. invocation_name records
+    the scope's time span so links can trigger on this invocation.
+    """
     if depth > MAX_USE_DEPTH:
         raise RenderPlanError(
             f"strategy use depth over {MAX_USE_DEPTH} — a use cycle "
@@ -2047,6 +2106,11 @@ def apply_strategy(ctx, strat, scope_words, scope_lines, scope_id,
 
 
 def apply_section(ctx, section, resolver):
+    """Apply one playbook section: resolve its line scope (range,
+    time-only, or whole song), record any background layer window,
+    apply its voice re-coloring, then its uses/moves/directives/links.
+    Time-only sections never re-bind lines a range section owns.
+    """
     name = section["name"]
     scope_id = name
     rng = section.get("range")
@@ -2145,6 +2209,12 @@ def apply_section(ctx, section, resolver):
 
 
 def apply_plan(ctx, plan, resolver):
+    """Apply a whole v2 plan (playbook or strategy) into ctx.
+
+    Playbook order: song-wide uses/moves/directives/links, then each
+    section. Words no plan staged are the fallback driver's job, not
+    this function's.
+    """
     kind = plan.get("kind")
     if kind == "strategy":
         words = list(range(len(ctx.words)))
@@ -2307,6 +2377,11 @@ def build_backgrounds(ctx, assets_dir, tmp_parent):
 
 
 def palette_colors(plan):
+    """Voice -> RGBA map for a plan: defaults, overridden by the
+    plan palette (first color = oz/solo, second = aux) and the
+    playbook `voices` block. A bad color warns and keeps the default
+    rather than failing the render over a palette typo.
+    """
     pal = plan.get("palette") or {}
     colors = dict(DEFAULT_COLORS)
     if isinstance(pal.get("colors"), list) and pal["colors"]:
@@ -2334,6 +2409,17 @@ def palette_colors(plan):
 
 
 def main():
+    """CLI: render a v2 staging plan to video.
+
+    --words/--alignment/--audio/--plan/--out are required; --strat and
+    --strats-json supply workspace strategies (workspace-first);
+    --width/--height/--fps override the plan's `output`; --assets-dir
+    resolves section-background footage by bare filename; --validate
+    renders sample frames and exits. Returns 2 for a missing font, 1
+    for an unsupported plan/background, else ffmpeg's exit code.
+    Frames pipe to ffmpeg (h264 crf 20, aac 192k); unchanged frames
+    are reused via the state-key memo, background key included.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--words", required=True)
     ap.add_argument("--alignment", required=True)

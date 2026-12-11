@@ -228,6 +228,10 @@ class _StreamDecoder:
     seek to an earlier source time) restarts the pipe with -ss."""
 
     def __init__(self, path, src_w, src_h, dst_w, dst_h, fps):
+        """Decoder for one footage file, contain-fit to dst_w x dst_h.
+
+        No ffmpeg process starts until the first frame is requested.
+        """
         self.path = path
         self.dst_w, self.dst_h, self.fps = dst_w, dst_h, fps
         self.filter = _fit_filter(src_w, src_h, dst_w, dst_h)
@@ -270,6 +274,7 @@ class _StreamDecoder:
         return Image.frombytes("RGB", (self.dst_w, self.dst_h), raw)
 
     def close(self):
+        """Kill the ffmpeg pipe if running; safe to call repeatedly."""
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -286,6 +291,14 @@ class BackgroundLayer:
 
     def __init__(self, spec, section_start, section_end, assets_dir,
                  out_w, out_h, fps, tmpdir):
+        """Build one section's background from its compiled-plan spec.
+
+        kind is footage/sample/clip/animation (see ast_nodes.Background).
+        Asset resolution and probing happen here, at staging, so a missing
+        or unreadable asset fails the job before any frame renders rather
+        than minutes into the frame loop. Raises BackgroundError with the
+        asset/source named.
+        """
         self.spec = spec
         self.start = float(section_start)
         self.end = float(section_end)
@@ -412,6 +425,7 @@ class BackgroundLayer:
         return img, key
 
     def close(self):
+        """Release the footage decoder pipe, if one was opened."""
         if self._decoder is not None:
             self._decoder.close()
 
@@ -423,6 +437,11 @@ class BackgroundCompositor:
 
     def __init__(self, backgrounds, assets_dir, out_w, out_h, fps,
                  tmpdir):
+        """Build every section layer up front (fail fast on bad assets).
+
+        backgrounds is [{spec, start, end}] in section order, as collected
+        by render_plan.apply_section.
+        """
         self.layers = []
         for bg in backgrounds:
             self.layers.append(BackgroundLayer(
@@ -437,9 +456,14 @@ class BackgroundCompositor:
         return None, None
 
     def close(self):
+        """Close every layer's decoder pipe."""
         for layer in self.layers:
             layer.close()
 
 
 def cleanup_tmpdir(tmpdir):
+    """Remove a background temp dir (sampled frames), ignoring errors.
+
+    Cleanup must never mask the render's own result or failure.
+    """
     shutil.rmtree(tmpdir, ignore_errors=True)

@@ -31,6 +31,12 @@ JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 
 
 def backfill_one(db_path, job_id):
+    """Insert one finished job's transcription into the cache.
+
+    Returns a human-readable outcome line (stored / already-present /
+    skipped with reason) rather than raising for the expected gaps —
+    a job whose words.json or audio is gone is reported, not fatal.
+    """
     job_dir = os.path.join(JOBS_DIR, job_id)
     job_path = os.path.join(job_dir, "job.json")
     if not os.path.exists(job_path):
@@ -62,6 +68,11 @@ def backfill_one(db_path, job_id):
 
 
 def main(argv):
+    """CLI: backfill each job id in argv[1:]; 2 on usage error.
+
+    One job's failure is reported and the rest still run. Run with an
+    empty queue: the worker is the cache's only other writer.
+    """
     if len(argv) < 2:
         print("usage: backfill_cache.py <job_id> [<job_id> ...]",
               file=sys.stderr)

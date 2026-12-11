@@ -32,6 +32,11 @@ _UNIT = re.compile(r"(ms|px|deg|s|%)")
 
 @dataclass
 class Token:
+    """One lexical token: type, value, optional unit, source position.
+
+    For NUMBER tokens written as a fraction, `fraction` keeps the exact
+    rational while `value` stays the float (see field comment).
+    """
     type: str          # IDENT, NUMBER, STRING, REGEX, COLOR, NEWLINE, EOF, or a literal symbol
     value: object
     unit: str | None = None   # for NUMBER: 's' | 'ms' | 'px' | 'deg' | '%' | None
@@ -43,9 +48,13 @@ class Token:
     fraction: object = None
 
     def is_kw(self, word):
+        """True when this token is the given keyword (case-insensitive)."""
         return self.type == "IDENT" and str(self.value).lower() == word
 
     def describe(self):
+        """Human-readable token description for error messages
+        ('end of file', 'string "..."', 'number 3s', ...).
+        """
         if self.type == "EOF":
             return "end of file"
         if self.type == "NEWLINE":
@@ -105,6 +114,12 @@ def _scan_regex(src, i, line, col, filename):
 
 
 def tokenize(source, filename="<string>"):
+    """Tokenize DSL source into a Token list ending in EOF.
+
+    Newlines are significant (block structure) except inside ()/[],
+    where they are suppressed. Raises DSLError with position on an
+    unrecognised character or unterminated string.
+    """
     tokens = []
     i = 0
     line = 1

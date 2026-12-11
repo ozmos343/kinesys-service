@@ -9,6 +9,11 @@ class DSLError(Exception):
     """A DSL error with a source location."""
 
     def __init__(self, message, filename=None, line=None, col=None):
+        """message plus optional filename/line/col source location.
+
+        The formatted location is the exception's str, so callers can
+        surface it verbatim to the DSL author.
+        """
         self.message = message
         self.filename = filename
         self.line = line
@@ -16,6 +21,7 @@ class DSLError(Exception):
         super().__init__(self.format())
 
     def format(self):
+        """``filename:line:col: message``, omitting absent parts."""
         where = ""
         if self.filename:
             where += str(self.filename)

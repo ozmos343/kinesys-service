@@ -46,6 +46,12 @@ def compile_source(source, filename="<string>", namespaces=None):
 
 
 def compile_ast(node, filename=None):
+    """Compile a parsed Strategy/Playbook AST to v2 plan JSON (dict).
+
+    Validates that every name a link refers to is declared first — a
+    dangling name is a DSLError here, not a silently inert video.
+    Raises DSLError for any other node type.
+    """
     _validate_names(node, filename)
     if isinstance(node, ast.Strategy):
         return _compile_strategy(node)

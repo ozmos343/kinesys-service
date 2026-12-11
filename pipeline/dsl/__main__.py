@@ -95,6 +95,10 @@ def _cmd_compile(args):
 
 
 def main(argv=None):
+    """CLI entry point: `compile` a .strat/.play file to plan JSON, or
+    `system` to list the built-in strategy library. Returns an exit
+    code; DSL errors print as file:line:col, never a traceback.
+    """
     parser = argparse.ArgumentParser(
         prog="dsl",
         description="compile kinetic typography DSL to staging-plan JSON",

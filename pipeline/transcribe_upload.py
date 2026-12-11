@@ -24,6 +24,16 @@ plus metadata keys: model, compute_type, initial_prompt_chars,
 transcribe_runtime_s.
 
 Exit codes: 0 ok, 2 no audio / bad lyrics, 3 transcribe/output failure.
+
+Roadmap — vocal stems (oz, Dec 9, 2026): timing accuracy is bounded
+by hearing word onsets through the full mix. The planned improvement
+is to time from an isolated vocal stem when one is available (Suno
+Get Stems -> Split from Mix, or a local Demucs separation as the
+fallback): with the instrumental out, onsets are unambiguous, and
+the dracula-flowz v2 re-time (Dec 10, 2026) moved 134 of 802 words
+by >=0.1s doing exactly this. Not wired into this service yet — this
+module still transcribes the full mix it is handed, so a stem, when
+the pipeline grows one, arrives as just another --mp3.
 """
 import argparse
 import json
@@ -52,6 +62,15 @@ def clean_prompt(lyrics, max_chars=1000):
 
 
 def main():
+    """CLI: transcribe --mp3 to word timings JSON at --out.
+
+    --lyrics is optional but strongly recommended: it seeds whisper's
+    initial_prompt. Without it the caller builds lyric lines from
+    whisper's own segments afterwards — the unreliable fallback the
+    upload page warns about. Timings only either way: whisper's words
+    are never trusted as lyric text. Returns 0 ok, 2 no audio / bad
+    lyrics, 3 decode/transcribe failure.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--mp3", required=True)
     ap.add_argument("--lyrics", required=False, default=None)

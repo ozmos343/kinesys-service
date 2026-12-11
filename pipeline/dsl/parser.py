@@ -72,7 +72,17 @@ def parse_source(source, filename="<string>", namespaces=None):
 
 
 class Parser:
+    """Recursive-descent parser for the kinetic DSL.
+
+    One file is either a strategy or a playbook. namespaces, when
+    given, maps a handle to its strategy names so @handle/ references
+    can be checked at parse time.
+    """
     def __init__(self, tokens, filename="<string>", namespaces=None):
+        """tokens from lexer.tokenize; filename labels errors;
+        namespaces optionally enables @handle/ checking (copied, so the
+        caller's sets are never mutated).
+        """
         self.tokens = tokens
         self.pos = 0
         self.filename = filename
@@ -84,16 +94,19 @@ class Parser:
     # -- token stream -------------------------------------------------
 
     def peek(self, offset=0):
+        """Token at pos+offset without consuming it; clamps at EOF."""
         i = min(self.pos + offset, len(self.tokens) - 1)
         return self.tokens[i]
 
     def next(self):
+        """Consume and return the current token; EOF is never consumed past."""
         tok = self.tokens[self.pos]
         if tok.type != "EOF":
             self.pos += 1
         return tok
 
     def error(self, message, tok=None):
+        """Raise DSLError at tok (default: current token) with message."""
         tok = tok or self.peek()
         raise DSLError(message, self.filename, tok.line, tok.col)
 
@@ -168,6 +181,11 @@ class Parser:
     # -- top level ----------------------------------------------------
 
     def parse(self):
+        """Parse the whole file: a Strategy or Playbook AST node.
+
+        Trailing content after the top-level block is an error, so a
+        second playbook in one file cannot be silently ignored.
+        """
         self._skip_newlines()
         tok = self.peek()
         if self._is_kw(tok, "strategy"):
@@ -732,6 +750,10 @@ class Parser:
         return (a, b)
 
     def parse_target(self):
+        """Parse a prim target (word/line/chars/words/group/range/...).
+
+        Public because target grammar is reused by several productions.
+        """
         tok = self.peek()
         word = self._kw(tok)
         if word in ("chars", "characters"):
@@ -784,6 +806,9 @@ class Parser:
         )
 
     def parse_lyric_range(self):
+        """Parse a lyric range (lines a..b / line n / words a..b of
+        line n) into the dict shape sections and groups carry.
+        """
         word = self._kw(self.peek())
         if word == "lines":
             self.next()

@@ -33,6 +33,13 @@ from collections import Counter
 
 
 def load_lines(path):
+    """Parse a lyric sheet into sung lines: [{text, voice, merged?}].
+
+    Blank lines and [section] tags are dropped; [voice 1]/[voice 2]
+    tags set the voice (oz/aux) for following lines, default 'solo'.
+    A line ending in '-' merges with the next same-voice line (a
+    hyphen-split word is one sung line). See the module docstring.
+    """
     raw = open(path, encoding="utf-8").read()
     lines = []
     voice = "solo"
@@ -63,12 +70,23 @@ def load_lines(path):
 
 
 def norm_tokens(text):
+    """Lowercase alphanumeric tokens of a text, for matching only.
+
+    Punctuation/case are stripped so lyric-sheet words can be paired
+    with whisper's hearing of them; display text never comes from here.
+    """
     text = text.lower()
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return [t for t in text.split() if t]
 
 
 def main():
+    """CLI: align --lyrics to --words timings, write --out JSON.
+
+    Returns 0 on success, 2 on bad input (unreadable/empty lyrics or
+    timings). The lyric sheet is the text of record: whisper supplies
+    timings only, never words.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--lyrics", required=True)
     ap.add_argument("--words", required=True)

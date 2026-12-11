@@ -34,21 +34,28 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 # ---------------------------------------------------------------- easings
 def linear(p):
+    """Easing: constant rate. p is progress 0..1."""
     return p
 
 def ease_out_quad(p):
+    """Easing: quadratic deceleration into the end value."""
     return 1.0 - (1.0 - p) * (1.0 - p)
 
 def ease_out_cubic(p):
+    """Easing: cubic deceleration into the end value."""
     return 1.0 - (1.0 - p) ** 3
 
 def ease_in_out_cubic(p):
+    """Easing: cubic acceleration then deceleration, symmetric."""
     if p < 0.5:
         return 4.0 * p ** 3
     return 1.0 - (-2.0 * p + 2.0) ** 3 / 2.0
 
 def ease_out_back(p, s=1.70158):
     # overshoots past 1, then settles back to 1 — the "pop"
+    """Easing: overshoots past 1 then settles back — the 'pop'.
+    s controls overshoot strength.
+    """
     c1 = s
     c3 = c1 + 1.0
     return 1.0 + c3 * (p - 1.0) ** 3 + c1 * (p - 1.0) ** 2
@@ -81,6 +88,13 @@ class Tween:
 
     def __init__(self, attr, t0, duration, v0, v1, mode="fixed",
                  easing="linear"):
+        """One attribute tween: attr from v0 to v1 starting at t0.
+
+        mode is 'fixed' (duration seconds) or 'stretch' (duration already
+        resolved against the unit's window by the caller). Unknown mode
+        or easing asserts — a bad plan must fail at staging, not render
+        wrong. v0/v1 may be scalars or tuples (position/color).
+        """
         assert mode in MODES, f"unknown duration mode {mode!r}"
         assert easing in EASINGS, f"unknown easing {easing!r}"
         self.attr = attr
@@ -92,6 +106,11 @@ class Tween:
         self.easing = easing
 
     def value_at(self, t):
+        """Eased value at time t, clamped to the tween window.
+
+        Tuple values interpolate component-wise. A non-positive duration
+        is an instant set to v1.
+        """
         if self.duration <= 0:
             return self.v1
         p = _clamp01((t - self.t0) / self.duration)
@@ -174,6 +193,12 @@ class Element:
                  base_scale=1.0, base_opacity=1.0, base_rotation=0.0,
                  base_blur=0.0, base_skew=0.0, base_tracking=0.0,
                  base_kerning_scale=1.0, tag=""):
+        """One drawable unit: a settled-size RGBA image at centre (cx, cy),
+        visible enter..exit, with base transform state tweens modify.
+
+        color is the text color (r, g, b, a) or None; tag labels the
+        element for logs/debugging. See the class docstring.
+        """
         self.image = image  # RGBA PIL image at settled size
         self.base_cx = cx
         self.base_cy = cy
@@ -194,6 +219,7 @@ class Element:
         self._render_cache = {}  # (tracking, kerning_scale, color) -> image
 
     def add(self, tween):
+        """Attach a Tween; returns self for chaining."""
         self.tweens.append(tween)
         return self
 
@@ -253,6 +279,13 @@ class Element:
         # content swap first: a swapped image is used as-is (transforms
         # still apply; tracking/kerning/color re-render does not — the
         # swap image is pre-rendered).
+        """The image to draw for a state_at() state dict.
+
+        A content swap wins as-is (pre-rendered; transforms still apply,
+        tracking/kerning/color re-render does not). Otherwise text
+        elements re-render when tracking/kerning/color depart from base,
+        cached by that triple.
+        """
         if state["content"] >= 0:
             img = self.swaps[state["content"]][1]
         else:
@@ -318,6 +351,11 @@ class Renderer:
     footage or animation — composited underneath the type)."""
 
     def __init__(self, width=1024, height=1024, fps=24, bg=(0, 0, 0)):
+        """Stage size, frame rate, and solid background color.
+
+        Defaults are the original 1024x1024 @ 24fps stage; 0.9.8
+        parameterizes size via the playbook `output` or render request.
+        """
         self.width = width
         self.height = height
         self.fps = fps
@@ -327,6 +365,10 @@ class Renderer:
         # (0.9.8) bg_image is a full-frame RGB image (the background
         # layer's frame for t); the type composites over it. without
         # one the stage is the solid background color, as before.
+        """Composite one frame at time t: elements in list order over
+        bg_image (the background layer's frame) or the solid stage color.
+        Elements outside their enter/exit window are skipped.
+        """
         if bg_image is not None:
             canvas = bg_image.convert("RGB")
             if canvas.size != (self.width, self.height):
